@@ -115,6 +115,11 @@ cargo build --release                                              # Windows, on
 cargo xwin build --profile cross-release --target x86_64-pc-windows-msvc   # Windows, from Linux
 ```
 
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which publishes
+`openshen-installer-windows-x64.exe` and `openshen-installer-linux-x64.AppImage` to a GitHub
+release. openshen.net finds the installer by those names. A tag with a `-` (`v1.0.0-rc.1`) is
+published as a pre-release.
+
 ## Sandbox
 
 `scripts/sandbox.py` runs the debug build against `target/sandbox/`: a throwaway home, a fake
