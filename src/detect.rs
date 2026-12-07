@@ -1,0 +1,475 @@
+use std::path::{Path, PathBuf};
+
+use crate::paths;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GameInstall {
+    pub game_dir: PathBuf,
+    /// Linux only: the WINEPREFIX that runs this game, when a launcher tells us.
+    pub wine_prefix: Option<PathBuf>,
+}
+
+/// First valid game install found, checking launchers before guessing at folders.
+pub fn find_game() -> Option<GameInstall> {
+    candidates()
+        .into_iter()
+        .find(|c| paths::game_data_dir(&c.game_dir).is_some())
+}
+
+/// The prefix that runs `game_dir`, from the launcher that owns it or from the path itself.
+pub fn wine_prefix_for(game_dir: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let known = candidates()
+        .into_iter()
+        .filter(|c| same_dir(&c.game_dir, game_dir))
+        .find_map(|c| c.wine_prefix);
+    known.or_else(|| prefix_from_drive_c(game_dir))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// `/x/pfx/drive_c/Games/Genshin` -> `/x/pfx`.
+fn prefix_from_drive_c(game_dir: &Path) -> Option<PathBuf> {
+    game_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "drive_c"))
+        .and_then(Path::parent)
+        .filter(|p| p.join("user.reg").is_file())
+        .map(Path::to_path_buf)
+}
+
+/// `dir/pfx` or `dir` itself, whichever holds the user.reg we write to.
+#[cfg(not(windows))]
+fn real_prefix(dir: PathBuf) -> Option<PathBuf> {
+    [dir.join("pfx"), dir]
+        .into_iter()
+        .find(|p| p.join("user.reg").is_file())
+}
+
+/// `D:/Games/Genshin Impact game` from the log line naming its data folder.
+#[cfg(any(windows, test))]
+fn game_dir_in_log(text: &str) -> Option<&str> {
+    ["/GenshinImpact_Data", "/YuanShen_Data"]
+        .into_iter()
+        .find_map(|marker| {
+            let end = text.find(marker)?;
+            let line = &text[text[..end].rfind(['\n', '\r']).map_or(0, |i| i + 1)..end];
+            let colon = line
+                .rfind(":/")
+                .filter(|&i| i > 0 && line.as_bytes()[i - 1].is_ascii_alphabetic())?;
+            Some(&line[colon - 1..])
+        })
+}
+
+#[cfg(windows)]
+fn dir_only(game_dir: PathBuf) -> GameInstall {
+    GameInstall {
+        game_dir,
+        wine_prefix: None,
+    }
+}
+
+#[cfg(windows)]
+fn candidates() -> Vec<GameInstall> {
+    let mut out: Vec<GameInstall> = win::hoyoplay().into_iter().map(dir_only).collect();
+    out.extend(win::legacy_launcher().into_iter().map(dir_only));
+    out.extend(win::epic().into_iter().map(dir_only));
+    out.extend(win::unity_log().into_iter().map(dir_only));
+    out.extend(win::drive_scan().into_iter().map(dir_only));
+    out
+}
+
+#[cfg(not(windows))]
+fn candidates() -> Vec<GameInstall> {
+    let mut out = linux::twintail();
+    out.extend(linux::anime_game_launcher());
+    out.extend(linux::steam());
+    out
+}
+
+/// Epic and HoYoPlay keep the exe one or two folders below the path they record.
+fn with_game_subdirs(dir: PathBuf) -> Vec<PathBuf> {
+    let sub = [
+        "games/Genshin Impact game",
+        "Genshin Impact game",
+        "Genshin Impact Game",
+        "games/YuanShen",
+        "YuanShen",
+    ];
+    let mut out = vec![dir.clone()];
+    out.extend(sub.iter().map(|s| dir.join(s)));
+    out
+}
+
+#[cfg(windows)]
+mod win {
+    use std::path::PathBuf;
+
+    use winreg::RegKey;
+    use winreg::enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    };
+
+    use super::with_game_subdirs;
+
+    fn clean(path: String) -> PathBuf {
+        PathBuf::from(path.trim().trim_matches('"').replace('/', "\\"))
+    }
+
+    /// Walks HKCU\Software\{Cognosphere,miHoYo}\HYP for any hk4e key's GameInstallPath.
+    pub fn hoyoplay() -> Vec<PathBuf> {
+        fn walk(key: &RegKey, depth: u8, out: &mut Vec<PathBuf>) {
+            if let Ok(path) = key.get_value::<String, _>("GameInstallPath") {
+                out.push(clean(path));
+            }
+            if depth == 0 {
+                return;
+            }
+            for name in key.enum_keys().flatten() {
+                if let Ok(sub) = key.open_subkey(&name) {
+                    walk(&sub, depth - 1, out);
+                }
+            }
+        }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let mut out = Vec::new();
+        for vendor in ["Cognosphere", "miHoYo"] {
+            if let Ok(hyp) = hkcu.open_subkey(format!("Software\\{vendor}\\HYP")) {
+                // Bilibili nests the game five keys down: standalone\14_0\hk4e_cn\<id>\hk4e_cn.
+                walk(&hyp, 5, &mut out);
+            }
+        }
+        out
+    }
+
+    pub fn legacy_launcher() -> Vec<PathBuf> {
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let mut out = Vec::new();
+        for name in ["Genshin Impact", "原神"] {
+            for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+                let path =
+                    format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{name}");
+                let Ok(key) = hklm.open_subkey_with_flags(path, KEY_READ | view) else {
+                    continue;
+                };
+                let Ok(launcher) = key.get_value::<String, _>("InstallPath") else {
+                    continue;
+                };
+                let launcher = clean(launcher);
+                if let Ok(ini) = std::fs::read_to_string(launcher.join("config.ini")) {
+                    let game = ini
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("game_install_path="));
+                    out.extend(game.map(|g| clean(g.to_string())));
+                }
+                out.push(launcher.join("Genshin Impact Game"));
+            }
+        }
+        out
+    }
+
+    pub fn epic() -> Vec<PathBuf> {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "C:\\ProgramData".into());
+        let dir = program_data.join("Epic\\EpicGamesLauncher\\Data\\Manifests");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(item) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let genshin = item["AppName"] == "41869934302e4b8cafac2d3c0e7c293d"
+                || item["DisplayName"]
+                    .as_str()
+                    .is_some_and(|n| n.contains("Genshin"));
+            if let (true, Some(loc)) = (genshin, item["InstallLocation"].as_str()) {
+                out.extend(with_game_subdirs(clean(loc.to_string())));
+            }
+        }
+        out
+    }
+
+    /// The game logs its own data folder path, e.g. `D:/Games/Genshin Impact game/GenshinImpact_Data/`.
+    pub fn unity_log() -> Vec<PathBuf> {
+        let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for name in ["Genshin Impact", "原神"] {
+            let log = profile
+                .join("AppData\\LocalLow\\miHoYo")
+                .join(name)
+                .join("output_log.txt");
+            let Ok(bytes) = std::fs::read(log) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            out.extend(super::game_dir_in_log(&text).map(|dir| clean(dir.to_string())));
+        }
+        out
+    }
+
+    pub fn drive_scan() -> Vec<PathBuf> {
+        const RELATIVE: [&str; 9] = [
+            "Program Files\\HoYoPlay\\games\\Genshin Impact game",
+            "HoYoPlay\\games\\Genshin Impact game",
+            "Games\\HoYoPlay\\games\\Genshin Impact game",
+            "Program Files\\Genshin Impact\\Genshin Impact game",
+            "Program Files\\Genshin Impact\\games\\Genshin Impact game",
+            "Genshin Impact\\Genshin Impact game",
+            "Program Files\\Epic Games\\GenshinImpact\\games\\Genshin Impact game",
+            "Epic Games\\GenshinImpact\\games\\Genshin Impact game",
+            "Program Files\\miHoYo Launcher\\games\\Genshin Impact Game",
+        ];
+        let mut out = Vec::new();
+        for letter in b'C'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.is_dir() {
+                out.extend(RELATIVE.iter().map(|r| root.join(r)));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(not(windows))]
+mod linux {
+    use std::path::PathBuf;
+
+    use super::{GameInstall, real_prefix, with_game_subdirs};
+    use crate::paths::{home, local_data};
+
+    pub fn twintail() -> Vec<GameInstall> {
+        let dbs = [
+            local_data().join("twintaillauncher/storage.db"),
+            home().join(".var/app/app.twintaillauncher.ttl/data/twintaillauncher/storage.db"),
+        ];
+        let mut out = Vec::new();
+        for db in dbs.iter().filter(|db| db.is_file()) {
+            let Ok(conn) = rusqlite::Connection::open_with_flags(
+                db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                continue;
+            };
+            let sql = "SELECT i.directory, i.runner_prefix_path FROM install i \
+                       JOIN manifest m ON m.id = i.manifest_id WHERE m.filename LIKE 'hk4e%'";
+            let Ok(mut stmt) = conn.prepare(sql) else {
+                continue;
+            };
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            });
+            for (dir, prefix) in rows.into_iter().flatten().flatten() {
+                // Twintail stores the compatdata folder for Proton, the prefix itself for Wine.
+                let prefix = prefix.and_then(|p| real_prefix(p.into()));
+                out.push(GameInstall {
+                    game_dir: dir.into(),
+                    wine_prefix: prefix,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn anime_game_launcher() -> Vec<GameInstall> {
+        let dirs = [
+            std::env::var_os("LAUNCHER_FOLDER").map(PathBuf::from),
+            Some(local_data().join("anime-game-launcher")),
+            Some(
+                home()
+                    .join(".var/app/moe.launcher.an-anime-game-launcher/data/anime-game-launcher"),
+            ),
+        ];
+        let mut out = Vec::new();
+        for dir in dirs.into_iter().flatten() {
+            let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let prefix = json["game"]["wine"]["prefix"]
+                .as_str()
+                .and_then(|p| real_prefix(p.into()));
+            for region in ["global", "china"] {
+                if let Some(path) = json["game"]["path"][region].as_str() {
+                    out.push(GameInstall {
+                        game_dir: path.into(),
+                        wine_prefix: prefix.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn steam() -> Vec<GameInstall> {
+        let roots = [
+            local_data().join("Steam"),
+            home().join(".steam/steam"),
+            home().join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        ];
+        let mut out = Vec::new();
+        for root in roots.iter().filter(|r| r.is_dir()) {
+            let Ok(users) = std::fs::read_dir(root.join("userdata")) else {
+                continue;
+            };
+            for user in users.flatten() {
+                let Ok(bytes) = std::fs::read(user.path().join("config/shortcuts.vdf")) else {
+                    continue;
+                };
+                for (appid, exe) in shortcuts(&bytes) {
+                    let exe = PathBuf::from(exe.trim_matches('"'));
+                    let Some(dir) = exe.parent() else { continue };
+                    let prefix = real_prefix(root.join(format!("steamapps/compatdata/{appid}")));
+                    for game_dir in with_game_subdirs(dir.to_path_buf()) {
+                        out.push(GameInstall {
+                            game_dir,
+                            wine_prefix: prefix.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// (appid, Exe) of each non-Steam shortcut that points at the game or its launcher.
+    pub(super) fn shortcuts(buf: &[u8]) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let Some(root) = parse_map(buf, &mut pos) else {
+            return out;
+        };
+        for (_, entry) in root
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                Val::Map(m) if k.eq_ignore_ascii_case("shortcuts") => Some(m),
+                _ => None,
+            })
+            .flatten()
+        {
+            let Val::Map(fields) = entry else { continue };
+            let get = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v)
+            };
+            let (Some(Val::Int(appid)), Some(Val::Str(exe))) = (get("appid"), get("exe")) else {
+                continue;
+            };
+            let lower = exe.to_ascii_lowercase();
+            if lower.contains("genshin") || lower.contains("yuanshen") || lower.contains("hoyoplay")
+            {
+                out.push((*appid, exe.clone()));
+            }
+        }
+        out
+    }
+
+    #[derive(Debug)]
+    enum Val {
+        Map(Vec<(String, Val)>),
+        Str(String),
+        Int(u32),
+    }
+
+    fn cstr(buf: &[u8], pos: &mut usize) -> Option<String> {
+        let len = buf.get(*pos..)?.iter().position(|&b| b == 0)?;
+        let s = String::from_utf8_lossy(&buf[*pos..*pos + len]).into_owned();
+        *pos += len + 1;
+        Some(s)
+    }
+
+    fn parse_map(buf: &[u8], pos: &mut usize) -> Option<Vec<(String, Val)>> {
+        let mut out = Vec::new();
+        loop {
+            // Real files drop the root map's end byte, so EOF closes it.
+            let Some(&kind) = buf.get(*pos) else {
+                return Some(out);
+            };
+            *pos += 1;
+            if kind == 0x08 {
+                return Some(out);
+            }
+            let key = cstr(buf, pos)?;
+            let val = match kind {
+                0x00 => Val::Map(parse_map(buf, pos)?),
+                0x01 => Val::Str(cstr(buf, pos)?),
+                0x02 => {
+                    let raw = buf.get(*pos..*pos + 4)?;
+                    *pos += 4;
+                    Val::Int(u32::from_le_bytes(raw.try_into().ok()?))
+                }
+                _ => return None,
+            };
+            out.push((key, val));
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_binary_shortcuts() {
+        let mut b = vec![0x00];
+        b.extend(b"shortcuts\0");
+        b.push(0x00);
+        b.extend(b"0\0");
+        b.push(0x02);
+        b.extend(b"appid\0");
+        b.extend(3_000_000_001u32.to_le_bytes());
+        b.push(0x01);
+        b.extend(b"Exe\0\"/games/Genshin Impact game/GenshinImpact.exe\"\0");
+        b.extend([0x08, 0x08]);
+        let found = linux::shortcuts(&b);
+        assert_eq!(
+            found,
+            vec![(
+                3_000_000_001,
+                "\"/games/Genshin Impact game/GenshinImpact.exe\"".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn prefix_from_drive_c_needs_a_real_prefix() {
+        let root = std::env::temp_dir().join(format!("osi-pfx-{}", std::process::id()));
+        let game = root.join("pfx/drive_c/Games/Genshin");
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(prefix_from_drive_c(&game), None);
+        std::fs::write(root.join("pfx/user.reg"), "").unwrap();
+        assert_eq!(prefix_from_drive_c(&game), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.clone()), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.join("pfx")), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.join("pfx/drive_c")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unity_log_path_keeps_spaces() {
+        let log = "noise\n[Subsystems] Discovering subsystems at path D:/My Games/Genshin Impact game/GenshinImpact_Data/UnitySubsystems\n";
+        assert_eq!(
+            game_dir_in_log(log),
+            Some("D:/My Games/Genshin Impact game")
+        );
+        assert_eq!(game_dir_in_log("path é:/x/GenshinImpact_Data"), None);
+    }
+}

@@ -1,0 +1,245 @@
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::{Config, Edition, LATEST};
+use crate::paths;
+
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .user_agent(format!(
+            "open-shen-installer/{} ({}-{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+        .build()
+        .into()
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Bin,
+    Client(Edition),
+    Compass,
+    Resources,
+}
+
+impl Stream {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stream::Bin => "Open Shen server",
+            Stream::Client(_) => "client patch",
+            Stream::Compass => "YS Compass",
+            Stream::Resources => "server resources",
+        }
+    }
+
+    /// The path after the host, with `{v}` standing in for the version.
+    fn path(self, manifest: bool) -> String {
+        let prefix = if manifest { "/manifest" } else { "" };
+        let v = if manifest { "" } else { "/{v}" };
+        match self {
+            Stream::Bin => format!("{prefix}/bin/{}{v}", paths::bin_platform()),
+            Stream::Compass => {
+                format!(
+                    "{prefix}/compass/{}{v}",
+                    paths::compass_platform().unwrap_or("linux-x86")
+                )
+            }
+            Stream::Resources => format!("{prefix}/resources{v}"),
+            Stream::Client(e) => format!("{prefix}/client{v}?edition={}", e.as_str()),
+        }
+    }
+
+    pub fn version(self, config: &Config) -> &str {
+        match self {
+            Stream::Bin => &config.versions.bin,
+            Stream::Client(_) => &config.versions.client,
+            Stream::Compass => &config.versions.compass,
+            Stream::Resources => &config.versions.resources,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Manifest {
+    pub schema: u32,
+    pub latest: String,
+    pub versions: Vec<Release>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default)]
+    pub released: Option<String>,
+}
+
+impl Manifest {
+    pub fn release(&self, version: &str) -> Option<&Release> {
+        let want = if version == LATEST {
+            self.latest.as_str()
+        } else {
+            version
+        };
+        self.versions.iter().find(|r| r.version == want)
+    }
+}
+
+pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest> {
+    let url = format!("{}{}", base.trim_end_matches('/'), stream.path(true));
+    let mut resp = AGENT
+        .get(&url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    let manifest: Manifest = resp
+        .body_mut()
+        .read_json()
+        .with_context(|| format!("parse {url}"))?;
+    if manifest.schema != 1 {
+        bail!("{url} uses manifest schema {}, expected 1", manifest.schema);
+    }
+    Ok(manifest)
+}
+
+pub struct Download<'a> {
+    pub url: String,
+    /// What the bytes must hash to; None downloads unverified.
+    pub expect: Option<&'a Release>,
+}
+
+/// Picks the concrete URL for a stream and the release it must match.
+pub fn plan<'a>(
+    base: &str,
+    stream: Stream,
+    version: &str,
+    manifest: Option<&'a Manifest>,
+) -> Download<'a> {
+    let expect = manifest.and_then(|m| m.release(version));
+    let concrete = expect.map_or(version, |r| r.version.as_str());
+    let url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        stream.path(false).replace("{v}", concrete)
+    );
+    Download { url, expect }
+}
+
+/// Streams `url` to `dest` via a .part file; `progress` gets (done, total) bytes.
+pub fn download(
+    dl: &Download,
+    dest: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<String> {
+    let mut resp = AGENT
+        .get(&dl.url)
+        .call()
+        .with_context(|| format!("GET {}", dl.url))?;
+    let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
+    let part = dest.with_extension("part");
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file =
+        std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
+    let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    let result = (|| -> Result<()> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])?;
+            done += n as u64;
+            progress(done, total);
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    let hash = format!("{:x}", hasher.finalize());
+    let verdict = result.and_then(|()| match dl.expect {
+        Some(r) if r.size != done => {
+            bail!("{} is {done} bytes, the manifest says {}", dl.url, r.size)
+        }
+        Some(r) if !r.sha256.eq_ignore_ascii_case(&hash) => bail!("{} failed its checksum", dl.url),
+        _ => Ok(()),
+    });
+    if let Err(e) = verdict {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    let old = dest.with_extension("old");
+    let aside = cfg!(windows) && dest.extension().is_some_and(|e| e == "exe") && dest.exists() && {
+        // Windows won't overwrite a running exe but will rename it.
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(dest, &old).is_ok()
+    };
+    std::fs::rename(&part, dest).with_context(|| format!("move into {}", dest.display()))?;
+    if aside {
+        // Still running if this fails; the next update or uninstall gets it.
+        let _ = std::fs::remove_file(&old);
+    }
+    Ok(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> Manifest {
+        serde_json::from_str(
+            r#"{"schema":1,"latest":"0.4.0","versions":[
+                {"version":"0.4.0","sha256":"aa","size":2,"released":"2026-11-30T18:00:00Z"},
+                {"version":"0.3.2","sha256":"bb","size":3,"future_field":true}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn latest_resolves_to_concrete_url() {
+        let m = manifest();
+        let dl = plan(
+            "https://x/",
+            Stream::Client(Edition::Offline),
+            LATEST,
+            Some(&m),
+        );
+        assert_eq!(dl.url, "https://x/client/0.4.0?edition=offline");
+        assert_eq!(dl.expect.unwrap().sha256, "aa");
+    }
+
+    #[test]
+    fn no_manifest_downloads_latest_unverified() {
+        let dl = plan("https://x", Stream::Resources, LATEST, None);
+        assert_eq!(dl.url, "https://x/resources/latest");
+        assert!(dl.expect.is_none());
+    }
+
+    #[test]
+    fn manifest_paths() {
+        assert_eq!(Stream::Resources.path(true), "/manifest/resources");
+        assert_eq!(
+            Stream::Client(Edition::Patch).path(true),
+            "/manifest/client?edition=patch"
+        );
+        assert!(Stream::Bin.path(true).starts_with("/manifest/bin/"));
+    }
+}
