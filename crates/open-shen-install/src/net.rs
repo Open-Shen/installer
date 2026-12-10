@@ -97,12 +97,16 @@ pub struct Release {
 }
 
 impl Manifest {
-    pub fn release(&self, version: &str) -> Option<&Release> {
-        let want = if version == LATEST {
-            self.latest.as_str()
+    fn resolve<'a>(&'a self, version: &'a str) -> &'a str {
+        if version == LATEST {
+            &self.latest
         } else {
             version
-        };
+        }
+    }
+
+    pub fn release(&self, version: &str) -> Option<&Release> {
+        let want = self.resolve(version);
         self.versions.iter().find(|r| r.version == want)
     }
 }
@@ -147,14 +151,10 @@ pub fn plan<'a>(
 ) -> Result<Download<'a>, Error> {
     let expect = manifest
         .map(|m| {
-            m.release(version).ok_or_else(|| Error::NotInManifest {
+            let want = m.resolve(version);
+            m.release(want).ok_or_else(|| Error::NotInManifest {
                 what: stream.label(),
-                version: if version == LATEST {
-                    &m.latest
-                } else {
-                    version
-                }
-                .to_owned(),
+                version: want.to_owned(),
             })
         })
         .transpose()?;
@@ -427,6 +427,14 @@ mod tests {
             err.to_string(),
             r#"version ".." of the server resources isn't valid"#
         );
+    }
+
+    #[test]
+    fn unlisted_latest_is_refused_by_its_number() {
+        let mut m = manifest();
+        m.latest = "0.5.0".into();
+        let result = plan("https://x", Stream::Resources, LATEST, Some(&m));
+        assert!(matches!(&result, Err(Error::NotInManifest { version, .. }) if version == "0.5.0"));
     }
 
     #[test]
