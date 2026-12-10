@@ -204,6 +204,9 @@ pub fn download(
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
     let result = (|| -> Result<(), Error> {
+        if progress(0, total).is_break() {
+            return Err(Error::Cancelled);
+        }
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -318,6 +321,26 @@ mod tests {
         };
         download(&dl, &dest, |_, _| ControlFlow::Continue(())).unwrap();
         assert!(!legacy.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_lands_before_the_first_chunk() {
+        let dir = scratch("cancel-early");
+        let dest = dir.join("big.zip");
+        let dl = Download {
+            url: serve(vec![0; 1 << 20]),
+            expect: None,
+        };
+        let result = download(&dl, &dest, |done, _| {
+            if done == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(!part_path(&dest).exists() && !dest.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
