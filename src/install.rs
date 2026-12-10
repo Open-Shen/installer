@@ -151,7 +151,7 @@ fn sandbox_guard(config: &Config) -> Result<()> {
 pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>)> {
     config = config.normalized();
     if config.patch_game && config.game_dir.is_none() {
-        config.game_dir = detect::find_game().map(|g| g.game_dir);
+        config.game_dir = detect::find_games().into_iter().next().map(|g| g.game_dir);
     }
     config.install_dir = absolute(config.install_dir);
     config.user_dir = absolute(config.user_dir);

@@ -2,18 +2,73 @@ use std::path::{Path, PathBuf};
 
 use crate::paths;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    Global,
+    /// CN and Bilibili both run `YuanShen.exe`; their `config.ini` tells them apart.
+    China,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    HoYoPlay,
+    LegacyLauncher,
+    Epic,
+    UnityLog,
+    DriveScan,
+    Twintail,
+    AnimeGameLauncher,
+    Steam,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct GameInstall {
     pub game_dir: PathBuf,
+    pub region: Region,
+    pub source: Source,
     /// Linux only: the WINEPREFIX that runs this game, when a launcher tells us.
     pub wine_prefix: Option<PathBuf>,
 }
 
-/// First valid game install found, checking launchers before guessing at folders.
-pub fn find_game() -> Option<GameInstall> {
-    candidates()
-        .into_iter()
-        .find(|c| paths::game_data_dir(&c.game_dir).is_some())
+struct Candidate {
+    game_dir: PathBuf,
+    source: Source,
+    wine_prefix: Option<PathBuf>,
+}
+
+/// Every valid game install, launchers before guessed folders, each folder once.
+pub fn find_games() -> Vec<GameInstall> {
+    let mut found: Vec<GameInstall> = Vec::new();
+    for candidate in candidates() {
+        let Some(region) = region(&candidate.game_dir) else {
+            continue;
+        };
+
+        if found
+            .iter()
+            .any(|game| same_dir(&game.game_dir, &candidate.game_dir))
+        {
+            continue;
+        }
+
+        found.push(GameInstall {
+            game_dir: candidate.game_dir,
+            region,
+            source: candidate.source,
+            wine_prefix: candidate.wine_prefix,
+        });
+    }
+
+    found
+}
+
+fn region(game_dir: &Path) -> Option<Region> {
+    let data = paths::game_data_dir(game_dir)?;
+    if data.ends_with("YuanShen_Data") {
+        Some(Region::China)
+    } else {
+        Some(Region::Global)
+    }
 }
 
 /// The prefix that runs `game_dir`, from the launcher that owns it or from the path itself.
@@ -69,25 +124,29 @@ fn game_dir_in_log(text: &str) -> Option<&str> {
 }
 
 #[cfg(windows)]
-fn dir_only(game_dir: PathBuf) -> GameInstall {
-    GameInstall {
-        game_dir,
-        wine_prefix: None,
-    }
-}
+fn candidates() -> Vec<Candidate> {
+    let found = [
+        (Source::HoYoPlay, win::hoyoplay()),
+        (Source::LegacyLauncher, win::legacy_launcher()),
+        (Source::Epic, win::epic()),
+        (Source::UnityLog, win::unity_log()),
+        (Source::DriveScan, win::drive_scan()),
+    ];
 
-#[cfg(windows)]
-fn candidates() -> Vec<GameInstall> {
-    let mut out: Vec<GameInstall> = win::hoyoplay().into_iter().map(dir_only).collect();
-    out.extend(win::legacy_launcher().into_iter().map(dir_only));
-    out.extend(win::epic().into_iter().map(dir_only));
-    out.extend(win::unity_log().into_iter().map(dir_only));
-    out.extend(win::drive_scan().into_iter().map(dir_only));
+    let mut out = Vec::new();
+    for (source, dirs) in found {
+        out.extend(dirs.into_iter().map(|game_dir| Candidate {
+            game_dir,
+            source,
+            wine_prefix: None,
+        }));
+    }
+
     out
 }
 
 #[cfg(not(windows))]
-fn candidates() -> Vec<GameInstall> {
+fn candidates() -> Vec<Candidate> {
     let mut out = linux::twintail();
     out.extend(linux::anime_game_launcher());
     out.extend(linux::steam());
@@ -249,10 +308,10 @@ mod win {
 mod linux {
     use std::path::PathBuf;
 
-    use super::{GameInstall, real_prefix, with_game_subdirs};
+    use super::{Candidate, Source, real_prefix, with_game_subdirs};
     use crate::paths::{home, local_data};
 
-    pub fn twintail() -> Vec<GameInstall> {
+    pub fn twintail() -> Vec<Candidate> {
         let dbs = [
             local_data().join("twintaillauncher/storage.db"),
             home().join(".var/app/app.twintaillauncher.ttl/data/twintaillauncher/storage.db"),
@@ -276,8 +335,9 @@ mod linux {
             for (dir, prefix) in rows.into_iter().flatten().flatten() {
                 // Twintail stores the compatdata folder for Proton, the prefix itself for Wine.
                 let prefix = prefix.and_then(|p| real_prefix(p.into()));
-                out.push(GameInstall {
+                out.push(Candidate {
                     game_dir: dir.into(),
+                    source: Source::Twintail,
                     wine_prefix: prefix,
                 });
             }
@@ -285,7 +345,7 @@ mod linux {
         out
     }
 
-    pub fn anime_game_launcher() -> Vec<GameInstall> {
+    pub fn anime_game_launcher() -> Vec<Candidate> {
         let dirs = [
             std::env::var_os("LAUNCHER_FOLDER").map(PathBuf::from),
             Some(local_data().join("anime-game-launcher")),
@@ -307,8 +367,9 @@ mod linux {
                 .and_then(|p| real_prefix(p.into()));
             for region in ["global", "china"] {
                 if let Some(path) = json["game"]["path"][region].as_str() {
-                    out.push(GameInstall {
+                    out.push(Candidate {
                         game_dir: path.into(),
+                        source: Source::AnimeGameLauncher,
                         wine_prefix: prefix.clone(),
                     });
                 }
@@ -317,7 +378,7 @@ mod linux {
         out
     }
 
-    pub fn steam() -> Vec<GameInstall> {
+    pub fn steam() -> Vec<Candidate> {
         let roots = [
             local_data().join("Steam"),
             home().join(".steam/steam"),
@@ -337,8 +398,9 @@ mod linux {
                     let Some(dir) = exe.parent() else { continue };
                     let prefix = real_prefix(root.join(format!("steamapps/compatdata/{appid}")));
                     for game_dir in with_game_subdirs(dir.to_path_buf()) {
-                        out.push(GameInstall {
+                        out.push(Candidate {
                             game_dir,
+                            source: Source::Steam,
                             wine_prefix: prefix.clone(),
                         });
                     }
