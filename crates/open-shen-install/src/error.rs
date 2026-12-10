@@ -36,10 +36,17 @@ pub enum Error {
     NotAGame,
     #[error(
         "{} already exists and differs from the game's Astrolabe.dll, so neither can be \
-         backed up safely. Move one of them out of the Plugins folder and try again.",
+         backed up safely. Move one of them away and try again.",
         .0.display()
     )]
     ForeignBackup(PathBuf),
+    #[error(
+        "{} and {} both hold a different Astrolabe.dll, so we can't tell which is the game's \
+         original. Move one of them away and try again.",
+        .0.display(),
+        .1.display()
+    )]
+    TwoOriginals(PathBuf, PathBuf),
     #[cfg(not(windows))]
     #[error("{} is not a Wine registry file", .0.display())]
     NotWineRegistry(PathBuf),

@@ -53,7 +53,7 @@ def build_game(box: Path) -> Path:
     plugins = game / "GenshinImpact_Data" / "Plugins"
     plugins.mkdir(parents=True, exist_ok=True)
     (game / "GenshinImpact.exe").write_bytes(b"")
-    if not (plugins / "Astrolabe.dll").exists() and not (plugins / "Astrolabe.dll.orig").exists():
+    if not (plugins / "Astrolabe.dll").exists() and not (game / "AstrolabeOrig.dll").exists():
         (plugins / "Astrolabe.dll").write_bytes(b"ORIGINAL ASTROLABE")
     (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n")
     if not (pfx / "user.reg").exists():

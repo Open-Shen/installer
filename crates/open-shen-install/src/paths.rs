@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::astrolabe;
 use crate::error::{Error, fs_error};
 
 pub const EXE: &str = std::env::consts::EXE_SUFFIX;
@@ -32,7 +33,8 @@ pub fn is_ours(name: &str) -> bool {
     let exes = ["open-shen", "ys-compass", "open-shen-installer"].map(|n| format!("{n}{EXE}"));
     exes.iter().any(|e| e == name)
         || [
-            "Astrolabe.dll.orig",
+            astrolabe::ORIGINAL,
+            astrolabe::LEGACY_ORIGINAL,
             "open-shen-client.dll",
             "installer-state.toml",
         ]

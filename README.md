@@ -83,7 +83,7 @@ prefix on Linux. The CLI never starts it, and the sandbox only logs what it woul
 | --- | --- | --- |
 | Server, YS Compass, uninstaller | `install_dir/open-shen.exe`, `ys-compass.exe`, `open-shen-installer.exe` | same names without `.exe` |
 | Resources | `user_dir/resources.zip`, plus an empty `.open-shen-data` marker | same |
-| Client | `<game>/<GenshinImpact_Data or YuanShen_Data>/Plugins/Astrolabe.dll`; the original moves to `Astrolabe.dll.orig` beside it and is copied to `install_dir/Astrolabe.dll.orig` | same, inside the Wine prefix |
+| Client | `<game>/<GenshinImpact_Data or YuanShen_Data>/Plugins/Astrolabe.dll`; the original is copied to `<game>/AstrolabeOrig.dll`, where the client loads it, and to `install_dir/AstrolabeOrig.dll` | same, inside the Wine prefix |
 | Install locations | `HKCU\Software\Open Shen`: `InstallDir`, `UserDir`, `GameDir`, `Version` | `$XDG_CONFIG_HOME/open-shen/install.toml`, and the same keys in the game prefix's `user.reg` as `Z:\` paths |
 | Installed apps | `HKCU\…\Uninstall\Open Shen` | not offered |
 | Shortcut | Start Menu `YS Compass.lnk` | `$XDG_DATA_HOME/applications/ys-compass.desktop` |

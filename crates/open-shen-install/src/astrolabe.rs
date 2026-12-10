@@ -21,11 +21,47 @@ fn warn(report: &dyn Fn(Note), msg: impl Into<String>) {
     report(Note::Warn(msg.into()));
 }
 
+/// Must match `ORIGINAL_DLL` in open-shen-client's `proxy.rs`, which loads it beside the exe.
+pub(crate) const ORIGINAL: &str = "AstrolabeOrig.dll";
+
+/// Where installs before the client's layout kept the original, in Plugins and `install_dir`.
+pub(crate) const LEGACY_ORIGINAL: &str = "Astrolabe.dll.orig";
+
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Moves the original an older install left in Plugins to where the client looks for it.
+fn migrate(
+    astro: &Path,
+    orig: &Path,
+    install_dir: &Path,
+    report: &dyn Fn(Note),
+) -> Result<(), Error> {
+    let legacy = astro.with_file_name(LEGACY_ORIGINAL);
+    if legacy.is_file() {
+        if !orig.is_file() {
+            std::fs::rename(&legacy, orig).map_err(fs_error("move", &legacy))?;
+            log(
+                report,
+                format!("Moved {} to {}", legacy.display(), orig.display()),
+            );
+        } else if sha256_file(&legacy)? == sha256_file(orig)? {
+            paths::remove_file_quiet(&legacy)?;
+        } else {
+            return Err(Error::TwoOriginals(legacy, orig.to_path_buf()));
+        }
+    }
+
+    let legacy_backup = install_dir.join(LEGACY_ORIGINAL);
+    let backup = install_dir.join(ORIGINAL);
+    if legacy_backup.is_file() && !backup.is_file() {
+        std::fs::rename(&legacy_backup, &backup).map_err(fs_error("move", &legacy_backup))?;
+    }
+    Ok(())
 }
 
 /// Backs up the game's Astrolabe.dll once, then drops the client in its place.
@@ -37,33 +73,48 @@ pub fn patch_game(
     report: &dyn Fn(Note),
 ) -> Result<String, Error> {
     let astro = paths::astrolabe(game).ok_or(Error::NotAGame)?;
-    let orig = astro.with_extension("dll.orig");
+    let orig = game.join(ORIGINAL);
     let new_sha = sha256_file(client).map_err(fs_error("read the downloaded client", client))?;
-    if astro.is_file() {
-        let current = sha256_file(&astro)?;
-        let ours = prior == Some(current.as_str()) || current == new_sha;
-        // Someone else's .orig: renaming would clobber it and copying would lose the live dll.
-        if !ours && orig.is_file() && prior.is_none() && sha256_file(&orig)? != current {
-            return Err(Error::ForeignBackup(orig));
+    let current = if astro.is_file() {
+        Some(sha256_file(&astro)?)
+    } else {
+        None
+    };
+    let ours = current
+        .as_deref()
+        .is_some_and(|current| prior == Some(current) || current == new_sha);
+    if let Some(current) = &current
+        && !ours
+        && prior.is_none()
+    {
+        // Someone else's original: copying would clobber it and skipping would lose the live dll.
+        for found in [orig.clone(), astro.with_file_name(LEGACY_ORIGINAL)] {
+            if found.is_file() && sha256_file(&found)? != *current {
+                return Err(Error::ForeignBackup(found));
+            }
         }
-        if ours && !orig.is_file() {
-            warn(
-                report,
-                "The game's original Astrolabe.dll is missing; uninstall can't restore it",
-            );
-        } else if !ours && !(orig.is_file() && prior.is_none()) {
-            // Fresh install, or a game update put its own dll back: either way it's the original.
-            std::fs::rename(&astro, &orig).map_err(fs_error("rename", &astro))?;
-            log(
-                report,
-                format!("Renamed the game's Astrolabe.dll to {}", orig.display()),
-            );
+    }
+
+    migrate(&astro, &orig, install_dir, report)?;
+    if current.is_none() {
+        if !orig.is_file() {
+            warn(report, "The game has no Astrolabe.dll to back up");
         }
-    } else if !orig.is_file() {
-        warn(report, "The game has no Astrolabe.dll to back up");
+    } else if ours && !orig.is_file() {
+        warn(
+            report,
+            "The game's original Astrolabe.dll is missing; uninstall can't restore it",
+        );
+    } else if !ours && !(orig.is_file() && prior.is_none()) {
+        // Fresh install, or a game update put its own dll back: either way it's the original.
+        std::fs::copy(&astro, &orig).map_err(fs_error("copy to", &orig))?;
+        log(
+            report,
+            format!("Copied the game's Astrolabe.dll to {}", orig.display()),
+        );
     }
     if orig.is_file() {
-        let backup = install_dir.join("Astrolabe.dll.orig");
+        let backup = install_dir.join(ORIGINAL);
         std::fs::copy(&orig, &backup).map_err(fs_error("back up to", &backup))?;
     }
     std::fs::copy(client, &astro).map_err(fs_error("write", &astro))?;
@@ -88,7 +139,8 @@ pub fn restore_game(
         );
         return Ok(());
     };
-    let orig = astro.with_extension("dll.orig");
+    let orig = game.join(ORIGINAL);
+    migrate(&astro, &orig, install_dir, report)?;
     if let Some(sha) = client_sha
         && astro.is_file()
         && let current = sha256_file(&astro)?
@@ -102,7 +154,7 @@ pub fn restore_game(
         );
         return Ok(());
     }
-    let backup = install_dir.join("Astrolabe.dll.orig");
+    let backup = install_dir.join(ORIGINAL);
     if orig.is_file() {
         std::fs::rename(&orig, &astro).map_err(fs_error("restore", &astro))?;
     } else if backup.is_file() {
@@ -132,15 +184,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let game = fake_game(&root);
         let astro = paths::astrolabe(&game).unwrap();
-        std::fs::write(astro.with_extension("dll.orig"), b"someone else's").unwrap();
+        std::fs::write(game.join("AstrolabeOrig.dll"), b"someone else's").unwrap();
         let client = root.join("client.dll");
         std::fs::write(&client, b"mod").unwrap();
         assert!(patch_game(&game, &client, &root, None, &quiet).is_err());
         assert_eq!(std::fs::read(&astro).unwrap(), b"original");
         assert_eq!(
-            std::fs::read(astro.with_extension("dll.orig")).unwrap(),
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
             b"someone else's"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn patch_refuses_a_foreign_legacy_orig_without_moving_it() {
+        let root = std::env::temp_dir().join(format!("osi-foreign-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = fake_game(&root);
+        let legacy = paths::astrolabe(&game).unwrap().with_extension("dll.orig");
+        std::fs::write(&legacy, b"someone else's").unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+        assert!(patch_game(&game, &client, &root, None, &quiet).is_err());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"someone else's");
+        assert!(!game.join("AstrolabeOrig.dll").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -166,13 +233,13 @@ mod tests {
         let client = install.join("client.dll");
         std::fs::write(&client, b"mod v1").unwrap();
         let astro = paths::astrolabe(&game).unwrap();
-        let orig = astro.with_extension("dll.orig");
+        let orig = game.join("AstrolabeOrig.dll");
 
         let sha1 = patch_game(&game, &client, &install, None, &quiet).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"mod v1");
         assert_eq!(std::fs::read(&orig).unwrap(), b"original");
         assert_eq!(
-            std::fs::read(install.join("Astrolabe.dll.orig")).unwrap(),
+            std::fs::read(install.join("AstrolabeOrig.dll")).unwrap(),
             b"original"
         );
 
@@ -198,7 +265,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let game = fake_game(&root);
         let astro = paths::astrolabe(&game).unwrap();
-        let orig = astro.with_extension("dll.orig");
+        let orig = game.join("AstrolabeOrig.dll");
         std::fs::write(&orig, b"old original").unwrap();
         restore_game(&game, &root, Some("not-the-current-hash"), &quiet).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"original");
@@ -212,7 +279,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let game = fake_game(&root);
         let astro = paths::astrolabe(&game).unwrap();
-        std::fs::write(astro.with_extension("dll.orig"), b"original").unwrap();
+        let orig = game.join("AstrolabeOrig.dll");
+        std::fs::write(&orig, b"original").unwrap();
         let logs = std::sync::Mutex::new(Vec::new());
         let report = |note: Note| {
             if let Note::Log(line) = note {
@@ -221,12 +289,98 @@ mod tests {
         };
         restore_game(&game, &root, Some("not-the-current-hash"), &report).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+        assert!(!orig.exists());
         assert!(
             logs.lock()
                 .unwrap()
                 .iter()
                 .any(|l| l.starts_with("Restored")),
             "{logs:?}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The game as an installer before `AstrolabeOrig.dll` left it: patched, original in Plugins.
+    fn old_layout(root: &Path) -> (PathBuf, PathBuf, String) {
+        let game = fake_game(root);
+        let install = root.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(astro.with_extension("dll.orig"), b"original").unwrap();
+        std::fs::write(install.join("Astrolabe.dll.orig"), b"original").unwrap();
+        std::fs::write(&astro, b"mod v1").unwrap();
+        let sha = sha256_file(&astro).unwrap();
+        (game, install, sha)
+    }
+
+    #[test]
+    fn repatching_an_old_layout_moves_the_original_beside_the_exe() {
+        let root = std::env::temp_dir().join(format!("osi-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, install, sha) = old_layout(&root);
+        let astro = paths::astrolabe(&game).unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod v2").unwrap();
+
+        patch_game(&game, &client, &install, Some(&sha), &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"mod v2");
+        assert_eq!(
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(install.join("AstrolabeOrig.dll")).unwrap(),
+            b"original"
+        );
+        assert!(!astro.with_extension("dll.orig").exists());
+        assert!(!install.join("Astrolabe.dll.orig").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoring_an_old_layout_puts_the_original_back() {
+        let root = std::env::temp_dir().join(format!("osi-old-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, install, sha) = old_layout(&root);
+        let astro = paths::astrolabe(&game).unwrap();
+
+        restore_game(&game, &install, Some(&sha), &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+        assert!(!astro.with_extension("dll.orig").exists());
+        assert!(!game.join("AstrolabeOrig.dll").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_falls_back_to_an_old_layout_backup() {
+        let root = std::env::temp_dir().join(format!("osi-old-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, install, sha) = old_layout(&root);
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::remove_file(astro.with_extension("dll.orig")).unwrap();
+
+        restore_game(&game, &install, Some(&sha), &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_different_originals_stop_the_swap() {
+        let root = std::env::temp_dir().join(format!("osi-two-orig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, install, sha) = old_layout(&root);
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(game.join("AstrolabeOrig.dll"), b"someone else's").unwrap();
+
+        assert!(restore_game(&game, &install, Some(&sha), &quiet).is_err());
+        assert_eq!(std::fs::read(&astro).unwrap(), b"mod v1");
+        assert_eq!(
+            std::fs::read(astro.with_extension("dll.orig")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
+            b"someone else's"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

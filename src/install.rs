@@ -407,7 +407,7 @@ fn patch_game_elevating(
     report: Report,
 ) -> Result<String> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !plugins.as_deref().is_some_and(needs_elevation) {
+    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
         let note = |note: Note| report(note.into());
         return Ok(astrolabe::patch_game(
             game,
@@ -443,7 +443,7 @@ fn restore_game_elevating(
     report: Report,
 ) -> Result<()> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !plugins.as_deref().is_some_and(needs_elevation) {
+    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
         let note = |note: Note| report(note.into());
         return Ok(astrolabe::restore_game(
             game,
@@ -629,6 +629,7 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         for name in [
             "installer-state.toml",
+            "AstrolabeOrig.dll",
             "Astrolabe.dll.orig",
             "open-shen.part",
         ] {
