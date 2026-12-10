@@ -240,6 +240,9 @@ pub fn download(
     std::fs::rename(&part, dest)
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&part);
+            if aside {
+                let _ = std::fs::rename(&old, dest);
+            }
         })
         .map_err(fs_error("move into", dest))?;
     if aside {
