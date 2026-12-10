@@ -6,8 +6,9 @@ use crate::paths;
 #[non_exhaustive]
 pub enum Region {
     Global,
-    /// CN and Bilibili both run `YuanShen.exe`; their `config.ini` tells them apart.
     China,
+    /// Runs the CN build under its own HoYoPlay launcher.
+    Bilibili,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,13 +72,38 @@ fn validate(candidate: Candidate) -> Option<GameInstall> {
     })
 }
 
-fn region(game_dir: &Path) -> Option<Region> {
+/// The region of the game in `game_dir`, or `None` when it holds no game.
+pub fn region(game_dir: &Path) -> Option<Region> {
     let data = paths::game_data_dir(game_dir)?;
-    if data.ends_with("YuanShen_Data") {
-        Some(Region::China)
-    } else {
-        Some(Region::Global)
+    if data.ends_with("GenshinImpact_Data") {
+        return Some(Region::Global);
     }
+
+    let ini = std::fs::read_to_string(game_dir.join("config.ini")).unwrap_or_default();
+    let bilibili = general_value(&ini, "cps") == Some("bilibili")
+        || general_value(&ini, "channel") == Some("14");
+    Some(if bilibili {
+        Region::Bilibili
+    } else {
+        Region::China
+    })
+}
+
+/// The value of `key` in the `[General]` section of a `config.ini`.
+fn general_value<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
+    let mut in_general = false;
+    for line in ini.lines().map(|l| l.trim_start_matches('\u{feff}').trim()) {
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_general = section.trim().eq_ignore_ascii_case("General");
+        } else if in_general
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim() == key
+        {
+            return Some(value.trim());
+        }
+    }
+
+    None
 }
 
 /// The prefix that runs `game_dir`, from the launcher that owns it or from the path itself.
@@ -554,6 +580,73 @@ mod tests {
         assert_eq!(found[0].source, Source::Steam);
         assert_eq!(found[0].wine_prefix, Some(root.join("pfx")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn game_folder(name: &str, exe: &str, ini: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("osi-region-{name}-{}", std::process::id()));
+        let data = exe.replace(".exe", "_Data");
+        std::fs::create_dir_all(dir.join(data)).unwrap();
+        std::fs::write(dir.join(exe), b"").unwrap();
+        if let Some(ini) = ini {
+            std::fs::write(dir.join("config.ini"), ini).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn region_reads_the_exe_then_config_ini() {
+        let cases = [
+            (
+                "global",
+                "GenshinImpact.exe",
+                Some("[General]\ncps=hoyoverse\n"),
+                Region::Global,
+            ),
+            (
+                "cn",
+                "YuanShen.exe",
+                Some("[General]\nchannel=1\ncps=mihoyo\nsub_channel=1\n"),
+                Region::China,
+            ),
+            ("cn-bare", "YuanShen.exe", None, Region::China),
+            (
+                "bili",
+                "YuanShen.exe",
+                Some("[General]\nchannel=14\ncps=bilibili\n"),
+                Region::Bilibili,
+            ),
+            (
+                "bili-cps",
+                "YuanShen.exe",
+                Some("\u{feff}[General]\r\ncps = bilibili\r\n"),
+                Region::Bilibili,
+            ),
+            (
+                "bili-channel",
+                "YuanShen.exe",
+                Some("\u{feff}[general]\r\nchannel=14\r\n"),
+                Region::Bilibili,
+            ),
+            (
+                "other-section",
+                "YuanShen.exe",
+                Some("[Other]\ncps=bilibili\n"),
+                Region::China,
+            ),
+        ];
+        for (name, exe, ini, expected) in cases {
+            let dir = game_folder(name, exe, ini);
+            assert_eq!(region(&dir), Some(expected), "{name}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn region_needs_a_game_folder() {
+        let dir = game_folder("empty", "YuanShen.exe", None);
+        std::fs::remove_file(dir.join("YuanShen.exe")).unwrap();
+        assert_eq!(region(&dir), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
