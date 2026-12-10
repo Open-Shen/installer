@@ -79,7 +79,8 @@ pub fn region(game_dir: &Path) -> Option<Region> {
         return Some(Region::Global);
     }
 
-    let ini = std::fs::read_to_string(game_dir.join("config.ini")).unwrap_or_default();
+    let bytes = std::fs::read(game_dir.join("config.ini")).unwrap_or_default();
+    let ini = String::from_utf8_lossy(&bytes);
     let bilibili = general_value(&ini, "cps") == Some("bilibili")
         || general_value(&ini, "channel") == Some("14");
     Some(if bilibili {
@@ -581,6 +582,26 @@ mod region_tests {
             assert_eq!(region(&dir), Some(expected), "{name}");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn region_reads_config_ini_past_a_bad_byte() {
+        let dir = game_folder("bad-byte", "YuanShen.exe", None);
+        std::fs::write(
+            dir.join("config.ini"),
+            b"[General]\nname=\xff\ncps=bilibili\n",
+        )
+        .unwrap();
+        assert_eq!(region(&dir), Some(Region::Bilibili));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn region_keeps_an_install_with_an_unreadable_config_ini() {
+        let dir = game_folder("ini-dir", "YuanShen.exe", None);
+        std::fs::create_dir(dir.join("config.ini")).unwrap();
+        assert_eq!(region(&dir), Some(Region::China));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
