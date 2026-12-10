@@ -134,7 +134,7 @@ pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest, Error> {
 
 pub struct Download<'a> {
     pub url: String,
-    /// What the bytes must hash to; None only when there was no manifest.
+    /// The release the bytes must match, or None to download unverified.
     pub expect: Option<&'a Release>,
 }
 
@@ -178,7 +178,7 @@ fn part_path(dest: &Path) -> PathBuf {
     part.into()
 }
 
-/// Streams `url` to `dest` via a .part file; `progress` gets (done, total) bytes and can cancel.
+/// Streams `dl.url` to `dest`, and `progress` can cancel it between chunks.
 pub fn download(
     dl: &Download,
     dest: &Path,
