@@ -152,6 +152,12 @@ pub fn patch_game(
         if !orig.is_file() {
             warn(report, "The game has no Astrolabe.dll to back up");
         }
+    } else if ours && !orig.is_file() && backup.is_file() {
+        copy_atomic(&backup, &orig)?;
+        log(
+            report,
+            format!("Put the backed up Astrolabe.dll back as {}", orig.display()),
+        );
     } else if ours && !orig.is_file() {
         warn(
             report,
@@ -384,6 +390,28 @@ mod tests {
         assert_eq!(
             std::fs::read(install.join("AstrolabeOrig.dll")).unwrap(),
             b"original b"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repair_recovers_a_missing_original_from_the_backup() {
+        let root = std::env::temp_dir().join(format!("osi-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = fake_game(&root);
+        let install = root.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let client = install.join("client.dll");
+        std::fs::write(&client, b"mod v1").unwrap();
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(&astro, b"mod v1").unwrap();
+        std::fs::write(install.join("AstrolabeOrig.dll"), b"original").unwrap();
+        let sha = sha256_file(&astro).unwrap();
+
+        patch_game(&game, &client, &install, Some(&sha), &quiet).unwrap();
+        assert_eq!(
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
+            b"original"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
