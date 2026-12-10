@@ -162,7 +162,10 @@ pub fn plan<'a>(
     // A leading dot rules out `..`, which a URL would resolve as a parent folder.
     let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
     if concrete.is_empty() || concrete.starts_with('.') || !concrete.chars().all(safe) {
-        return Err(Error::BadVersion(concrete.to_owned()));
+        return Err(Error::BadVersion {
+            what: stream.label(),
+            version: concrete.to_owned(),
+        });
     }
     let url = format!(
         "{}{}",
@@ -416,6 +419,17 @@ mod tests {
     }
 
     #[test]
+    fn bad_version_names_its_stream() {
+        let err = plan("https://x", Stream::Resources, "..", None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            r#"version ".." of the server resources isn't valid"#
+        );
+    }
+
+    #[test]
     fn unsafe_versions_never_reach_a_url() {
         let bad = [
             "../x",
@@ -431,13 +445,13 @@ mod tests {
         ];
         for bad in bad {
             let result = plan("https://x", Stream::Resources, bad, None);
-            assert!(matches!(result, Err(Error::BadVersion(_))), "{bad:?}");
+            assert!(matches!(result, Err(Error::BadVersion { .. })), "{bad:?}");
         }
         let mut m = manifest();
         m.latest = "../../x".into();
         m.versions[0].version = m.latest.clone();
         let result = plan("https://x", Stream::Resources, LATEST, Some(&m));
-        assert!(matches!(result, Err(Error::BadVersion(_))));
+        assert!(matches!(result, Err(Error::BadVersion { .. })));
         assert!(plan("https://x", Stream::Resources, "0.4.0-rc_1", None).is_ok());
         assert!(plan("https://x", Stream::Resources, "0.5.0+build.3", None).is_ok());
     }

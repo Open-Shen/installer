@@ -34,8 +34,8 @@ pub enum Error {
     Empty { url: String },
     #[error("version {version} of the {what} isn't in its manifest")]
     NotInManifest { what: &'static str, version: String },
-    #[error("{0:?} isn't a valid version")]
-    BadVersion(String),
+    #[error("version {version:?} of the {what} isn't valid")]
+    BadVersion { what: &'static str, version: String },
     #[error("download cancelled")]
     Cancelled,
     #[error(transparent)]
