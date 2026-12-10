@@ -366,16 +366,29 @@ mod tests {
 
     #[test]
     fn cancel_stops_and_removes_the_part() {
-        let dir = scratch("cancel");
-        let dest = dir.join("big.zip");
-        let dl = Download {
-            url: serve(vec![0; 1 << 20]),
-            expect: None,
+        let release = Release {
+            version: "0.4.0".into(),
+            sha256: "aa".into(),
+            size: 1 << 20,
+            released: None,
         };
-        let result = download(&dl, &dest, |_, _| ControlFlow::Break(()));
-        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
-        assert!(!part_path(&dest).exists() && !dest.exists());
-        std::fs::remove_dir_all(dir).unwrap();
+        for expect in [None, Some(&release)] {
+            let dir = scratch("cancel");
+            let dest = dir.join("big.zip");
+            let dl = Download {
+                url: serve(vec![0; 1 << 20]),
+                expect,
+            };
+            let mut calls = 0;
+            let result = download(&dl, &dest, |_, _| {
+                calls += 1;
+                ControlFlow::Break(())
+            });
+            assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+            assert_eq!(calls, 1);
+            assert!(!part_path(&dest).exists() && !dest.exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
