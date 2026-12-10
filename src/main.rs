@@ -1,10 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod config;
-mod detect;
 mod install;
-mod net;
-mod paths;
 mod redact;
 mod system;
 mod ui;
@@ -13,8 +9,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
+use open_shen_install::astrolabe::{self, Note};
+use open_shen_install::config::Config;
+use open_shen_install::{paths, state};
 
-use crate::config::Config;
 use crate::install::Event;
 
 const HELP: &str = "\
@@ -125,15 +123,15 @@ fn unknown_keys(text: &str) -> Vec<String> {
 }
 
 /// A config naming its own install folder never falls back to a different install.
-fn uninstall_state(config: &Config, given: bool) -> Result<install::State> {
-    let own = install::read_state(&config.install_dir).filter(|_| given);
+fn uninstall_state(config: &Config, given: bool) -> Result<state::State> {
+    let own = state::read(&config.install_dir).filter(|_| given);
     if given && own.is_none() && config.install_dir != paths::default_install_dir() {
         bail!(
             "No Open Shen install found in {}",
             config.install_dir.display()
         );
     }
-    own.or_else(install::find_installed)
+    own.or_else(state::find_installed)
         .context("Open Shen isn't installed")
 }
 
@@ -176,8 +174,8 @@ impl Console {
     }
 }
 
-fn print_event(event: Event) {
-    Console::default().report(event);
+fn print_note(note: Note) {
+    Console::default().report(note.into());
 }
 
 fn run(command: Command) -> Result<()> {
@@ -210,12 +208,12 @@ fn run(command: Command) -> Result<()> {
                 bail!("bad __patch arguments")
             };
             let prior = (prior != "-").then_some(prior.as_str());
-            install::patch_game(
+            astrolabe::patch_game(
                 game.as_ref(),
                 client.as_ref(),
                 install_dir.as_ref(),
                 prior,
-                &print_event,
+                &print_note,
             )?;
             Ok(())
         }
@@ -224,7 +222,8 @@ fn run(command: Command) -> Result<()> {
                 bail!("bad __restore arguments")
             };
             let sha = (sha != "-").then_some(sha.as_str());
-            install::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_event)
+            astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
+            Ok(())
         }
     }
 }

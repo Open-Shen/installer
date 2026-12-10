@@ -4962,18 +4962,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-shen-install"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "ureq",
+ "winreg 0.55.0",
+]
+
+[[package]]
 name = "open-shen-installer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
  "mslnk",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
+ "open-shen-install",
  "toml 0.8.23",
- "ureq",
  "windows-sys 0.61.2",
  "winreg 0.55.0",
 ]

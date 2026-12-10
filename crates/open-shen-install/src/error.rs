@@ -1,0 +1,57 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("{action} {}", path.display())]
+    File {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("GET {url}")]
+    Request {
+        url: String,
+        #[source]
+        source: ureq::Error,
+    },
+    #[error("parse {url}")]
+    Parse {
+        url: String,
+        #[source]
+        source: ureq::Error,
+    },
+    #[error("{url} uses manifest schema {schema}, expected 1")]
+    Schema { url: String, schema: u32 },
+    #[error("{url} is {got} bytes, the manifest says {want}")]
+    Size { url: String, got: u64, want: u64 },
+    #[error("{url} failed its checksum")]
+    Checksum { url: String },
+    #[error(transparent)]
+    Toml(#[from] toml::ser::Error),
+    #[error("the game folder has no GenshinImpact_Data or YuanShen_Data")]
+    NotAGame,
+    #[error(
+        "{} already exists and differs from the game's Astrolabe.dll, so neither can be \
+         backed up safely. Move one of them out of the Plugins folder and try again.",
+        .0.display()
+    )]
+    ForeignBackup(PathBuf),
+    #[cfg(not(windows))]
+    #[error("{} is not a Wine registry file", .0.display())]
+    NotWineRegistry(PathBuf),
+    #[cfg(windows)]
+    #[error("create HKCU\\Software\\Open Shen")]
+    Registry(#[source] io::Error),
+}
+
+pub(crate) fn fs_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+    move |source| Error::File {
+        action,
+        path: path.to_path_buf(),
+        source,
+    }
+}

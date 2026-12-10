@@ -1,0 +1,19 @@
+[package]
+name = "open-shen-install"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = { workspace = true }
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(not(windows))'.dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = { workspace = true }

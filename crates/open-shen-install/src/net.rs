@@ -1,13 +1,13 @@
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{Config, Edition, LATEST};
+use crate::error::{Error, fs_error};
 use crate::paths;
 
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
@@ -96,7 +96,7 @@ impl Manifest {
     }
 }
 
-pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest> {
+pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest, Error> {
     let url = format!("{}{}", base.trim_end_matches('/'), stream.path(true));
     let mut resp = AGENT
         .get(&url)
@@ -104,13 +104,19 @@ pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest> {
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .call()
-        .with_context(|| format!("GET {url}"))?;
-    let manifest: Manifest = resp
-        .body_mut()
-        .read_json()
-        .with_context(|| format!("parse {url}"))?;
+        .map_err(|source| Error::Request {
+            url: url.clone(),
+            source,
+        })?;
+    let manifest: Manifest = resp.body_mut().read_json().map_err(|source| Error::Parse {
+        url: url.clone(),
+        source,
+    })?;
     if manifest.schema != 1 {
-        bail!("{url} uses manifest schema {}, expected 1", manifest.schema);
+        return Err(Error::Schema {
+            url,
+            schema: manifest.schema,
+        });
     }
     Ok(manifest)
 }
@@ -143,23 +149,22 @@ pub fn download(
     dl: &Download,
     dest: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
-) -> Result<String> {
-    let mut resp = AGENT
-        .get(&dl.url)
-        .call()
-        .with_context(|| format!("GET {}", dl.url))?;
+) -> Result<String, Error> {
+    let mut resp = AGENT.get(&dl.url).call().map_err(|source| Error::Request {
+        url: dl.url.clone(),
+        source,
+    })?;
     let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
     let part = dest.with_extension("part");
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut file =
-        std::fs::File::create(&part).with_context(|| format!("create {}", part.display()))?;
+    let mut file = std::fs::File::create(&part).map_err(fs_error("create", &part))?;
     let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
-    let result = (|| -> Result<()> {
+    let result = (|| -> io::Result<()> {
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -175,11 +180,15 @@ pub fn download(
     })();
     drop(file);
     let hash = format!("{:x}", hasher.finalize());
-    let verdict = result.and_then(|()| match dl.expect {
-        Some(r) if r.size != done => {
-            bail!("{} is {done} bytes, the manifest says {}", dl.url, r.size)
-        }
-        Some(r) if !r.sha256.eq_ignore_ascii_case(&hash) => bail!("{} failed its checksum", dl.url),
+    let verdict = result.map_err(Error::from).and_then(|()| match dl.expect {
+        Some(r) if r.size != done => Err(Error::Size {
+            url: dl.url.clone(),
+            got: done,
+            want: r.size,
+        }),
+        Some(r) if !r.sha256.eq_ignore_ascii_case(&hash) => Err(Error::Checksum {
+            url: dl.url.clone(),
+        }),
         _ => Ok(()),
     });
     if let Err(e) = verdict {
@@ -192,7 +201,7 @@ pub fn download(
         let _ = std::fs::remove_file(&old);
         std::fs::rename(dest, &old).is_ok()
     };
-    std::fs::rename(&part, dest).with_context(|| format!("move into {}", dest.display()))?;
+    std::fs::rename(&part, dest).map_err(fs_error("move into", dest))?;
     if aside {
         // Still running if this fails; the next update or uninstall gets it.
         let _ = std::fs::remove_file(&old);

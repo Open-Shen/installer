@@ -11,12 +11,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use open_shen_install::config::{Config, Edition, LATEST, Opt, Preset};
+use open_shen_install::net::{self, Stream};
+use open_shen_install::paths;
 
 use super::installer::InstallerView;
 use super::widgets::{error_text, heading, help, muted, section_title};
-use crate::config::{Config, Edition, LATEST, Opt, Preset};
-use crate::net::{self, Stream};
-use crate::paths;
 
 const LATEST_LABEL: &str = "Latest";
 const LEFT_REMS: f32 = 22.;

@@ -78,7 +78,7 @@ fn window_options(size: Size<Pixels>, min_size: Size<Pixels>, cx: &App) -> Windo
     }
 }
 
-pub fn run(start: Start, config: crate::config::Config) -> Result<()> {
+pub fn run(start: Start, config: open_shen_install::config::Config) -> Result<()> {
     application()
         .with_assets(assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)

@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::error::{Error, fs_error};
+
 pub const EXE: &str = std::env::consts::EXE_SUFFIX;
 
 pub fn server_exe(install_dir: &Path) -> PathBuf {
@@ -133,6 +135,13 @@ pub fn game_dir_from_pick(path: &Path) -> Option<PathBuf> {
         path.to_path_buf()
     };
     game_data_dir(&dir).map(|_| dir)
+}
+
+pub(crate) fn remove_file_quiet(path: &Path) -> Result<(), Error> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fs_error("delete", path)(e)),
+        _ => Ok(()),
+    }
 }
 
 /// Probes the nearest existing ancestor, so nothing is created before install starts.

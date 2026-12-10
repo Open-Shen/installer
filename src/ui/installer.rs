@@ -9,14 +9,15 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use open_shen_install::config::{Config, Versions};
+use open_shen_install::state::{self, State};
+use open_shen_install::{detect, paths};
 
 use super::customize::CustomizeView;
 use super::widgets::{
     LogKind, countdown_button, heading, live_error, live_status, log_console, muted, title_bar,
 };
-use crate::config::{Config, Versions};
-use crate::install::{self, Event, State};
-use crate::{detect, paths};
+use crate::install::{self, Event};
 
 const COUNTDOWN: Duration = Duration::from_secs(3);
 const DISMISS: Duration = Duration::from_secs(10);
@@ -109,7 +110,7 @@ pub struct InstallerView {
 }
 
 pub fn open(start: Start, config: Config, cx: &mut App) {
-    let installed = install::find_installed();
+    let installed = state::find_installed();
     let phase = match (&installed, start) {
         (Some(_), Start::Uninstall) => Phase::ConfirmUninstall,
         (Some(_), Start::Auto) => Phase::Maintenance,
@@ -417,8 +418,7 @@ impl InstallerView {
             });
             let launched = is_install
                 && result.is_ok()
-                && install::read_state(&install_dir)
-                    .is_some_and(|s| install::launch_game(&s, &report));
+                && state::read(&install_dir).is_some_and(|s| install::launch_game(&s, &report));
             let mut p = lock(&progress);
             p.launched = launched;
             if let Err(e) = &result {

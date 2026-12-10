@@ -20,7 +20,7 @@ pub struct Redactor {
 
 impl Redactor {
     pub fn from_env() -> Self {
-        let home = crate::paths::home();
+        let home = open_shen_install::paths::home();
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let user = var("USERNAME")
             .or_else(|| var("USER"))
