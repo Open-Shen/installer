@@ -467,10 +467,12 @@ fn restore_game_elevating(
     Ok(())
 }
 
+type UninstallStep<'a> = (&'a str, Box<dyn Fn() -> Result<()> + 'a>);
+
 pub fn uninstall(state: &State, purge_user_data: bool, report: Report) -> Result<()> {
     let c = &state.config;
     sandbox_guard(c)?;
-    let mut steps: Vec<(&str, Box<dyn Fn() -> Result<()> + '_>)> = Vec::new();
+    let mut steps: Vec<UninstallStep> = Vec::new();
     if let (true, Some(game)) = (c.patch_game, c.game_dir.as_deref()) {
         // Runs first and aborts on failure, so the backup in the install folder survives.
         let sha = state.client_sha256.as_deref();

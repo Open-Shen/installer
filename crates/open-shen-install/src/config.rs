@@ -274,10 +274,10 @@ impl Config {
                     self.user_dir.display()
                 ));
             }
-            if let Some(url) = &self.resources_url {
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    out.push("The resources link must start with https:// or http://.".into());
-                }
+            if let Some(url) = &self.resources_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                out.push("The resources link must start with https:// or http://.".into());
             }
         }
         out
