@@ -190,6 +190,11 @@ pub fn download(
     })?;
     let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
     let part = part_path(dest);
+    let legacy = dest.with_extension("part");
+    if legacy != part {
+        // Older builds named the part file this way.
+        let _ = std::fs::remove_file(legacy);
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -297,6 +302,22 @@ mod tests {
         let result = download(&dl, &dest, |_, _| ControlFlow::Continue(()));
         assert!(matches!(result, Err(Error::File { .. })), "{result:?}");
         assert!(!part_path(&dest).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_removes_a_part_under_the_old_name() {
+        let dir = scratch("legacy");
+        let dest = dir.join("resources.zip");
+        let legacy = dest.with_extension("part");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&legacy, b"stale").unwrap();
+        let dl = Download {
+            url: serve(b"hi".to_vec()),
+            expect: None,
+        };
+        download(&dl, &dest, |_, _| ControlFlow::Continue(())).unwrap();
+        assert!(!legacy.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
