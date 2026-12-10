@@ -540,12 +540,7 @@ mod region_tests {
     #[test]
     fn region_reads_the_exe_then_config_ini() {
         let cases = [
-            (
-                "global",
-                "GenshinImpact.exe",
-                Some("[General]\ncps=hoyoverse\n"),
-                Region::Global,
-            ),
+            ("global", "GenshinImpact.exe", None, Region::Global),
             (
                 "cn",
                 "YuanShen.exe",
@@ -619,8 +614,8 @@ mod region_tests {
 
     #[test]
     fn region_needs_a_game_folder() {
-        let dir = game_folder("empty", "YuanShen.exe", None);
-        std::fs::remove_file(dir.join("YuanShen.exe")).unwrap();
+        let dir = std::env::temp_dir().join(format!("osi-region-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(region(&dir), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
