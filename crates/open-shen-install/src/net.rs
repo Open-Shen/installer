@@ -133,7 +133,7 @@ pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest, Error> {
 
 pub struct Download<'a> {
     pub url: String,
-    /// What the bytes must hash to; None downloads unverified.
+    /// What the bytes must hash to; None only when there was no manifest.
     pub expect: Option<&'a Release>,
 }
 
@@ -143,15 +143,27 @@ pub fn plan<'a>(
     stream: Stream,
     version: &str,
     manifest: Option<&'a Manifest>,
-) -> Download<'a> {
-    let expect = manifest.and_then(|m| m.release(version));
+) -> Result<Download<'a>, Error> {
+    let expect = manifest
+        .map(|m| {
+            m.release(version).ok_or_else(|| Error::NotInManifest {
+                what: stream.label(),
+                version: if version == LATEST {
+                    &m.latest
+                } else {
+                    version
+                }
+                .to_owned(),
+            })
+        })
+        .transpose()?;
     let concrete = expect.map_or(version, |r| r.version.as_str());
     let url = format!(
         "{}{}",
         base.trim_end_matches('/'),
         stream.path(false).replace("{v}", concrete)
     );
-    Download { url, expect }
+    Ok(Download { url, expect })
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -285,14 +297,15 @@ mod tests {
             Stream::Client(Edition::Offline),
             LATEST,
             Some(&m),
-        );
+        )
+        .unwrap();
         assert_eq!(dl.url, "https://x/client/0.4.0?edition=offline");
         assert_eq!(dl.expect.unwrap().sha256, "aa");
     }
 
     #[test]
     fn no_manifest_downloads_latest_unverified() {
-        let dl = plan("https://x", Stream::Resources, LATEST, None);
+        let dl = plan("https://x", Stream::Resources, LATEST, None).unwrap();
         assert_eq!(dl.url, "https://x/resources/latest");
         assert!(dl.expect.is_none());
     }
@@ -307,6 +320,13 @@ mod tests {
             part_path(Path::new("open-shen.exe")),
             Path::new("open-shen.exe.part")
         );
+    }
+
+    #[test]
+    fn version_missing_from_manifest_is_refused() {
+        let m = manifest();
+        let result = plan("https://x", Stream::Resources, "9.9.9", Some(&m));
+        assert!(matches!(result, Err(Error::NotInManifest { .. })));
     }
 
     #[test]

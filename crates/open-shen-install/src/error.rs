@@ -30,6 +30,8 @@ pub enum Error {
     Size { url: String, got: u64, want: u64 },
     #[error("{url} failed its checksum")]
     Checksum { url: String },
+    #[error("version {version} of the {what} isn't in its manifest")]
+    NotInManifest { what: &'static str, version: String },
     #[error(transparent)]
     Toml(#[from] toml::ser::Error),
     #[error("the game folder has no GenshinImpact_Data or YuanShen_Data")]

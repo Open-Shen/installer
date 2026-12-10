@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use open_shen_install::astrolabe::{self, Note};
-use open_shen_install::config::{Config, Edition, LATEST};
+use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, State};
@@ -301,19 +301,8 @@ fn run_step(
                     url: url.clone(),
                     expect: None,
                 },
-                None => net::plan(&c.autopatch_url, stream, version, manifest.as_ref()),
+                None => net::plan(&c.autopatch_url, stream, version, manifest.as_ref())?,
             };
-            if let (Some(m), None) = (&manifest, dl.expect) {
-                let want = if version == LATEST {
-                    m.latest.as_str()
-                } else {
-                    version
-                };
-                bail!(
-                    "version {want} of the {} isn't in its manifest",
-                    stream.label()
-                );
-            }
             log(report, format!("GET {}", dl.url));
             let hash = net::download(&dl, &dest, |done, total| {
                 if let Some(total) = total.filter(|t| *t > 0) {
