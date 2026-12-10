@@ -24,7 +24,7 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     });
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .user_agent(user_agent.clone())
         .build()
         .into()
