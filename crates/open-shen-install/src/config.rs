@@ -266,8 +266,9 @@ impl Config {
                 out.push("The data folder and the game folder must be separate folders.".into());
             } else if let Err(e) = paths::check_writable(&self.user_dir) {
                 out.push(format!("Can't write to {}: {e}", self.user_dir.display()));
-            } else if !(only_has(&self.user_dir, |n| n == "resources.part")
-                || paths::is_data_dir(&self.user_dir))
+            } else if !(only_has(&self.user_dir, |n| {
+                matches!(n, "resources.part" | "resources.zip.part")
+            }) || paths::is_data_dir(&self.user_dir))
             {
                 out.push(format!(
                     "{} already has other files in it. Choose an empty folder or the existing data folder.",
@@ -432,6 +433,8 @@ mod tests {
 
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join("data/resources.part"), b"").unwrap();
+        assert!(ok(&base), "a killed download must stay retryable");
+        std::fs::write(root.join("data/resources.zip.part"), b"").unwrap();
         assert!(ok(&base), "a killed download must stay retryable");
         std::fs::write(root.join("data/save.dat"), b"").unwrap();
         assert!(!ok(&base));

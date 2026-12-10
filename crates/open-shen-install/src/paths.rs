@@ -42,6 +42,7 @@ pub fn is_ours(name: &str) -> bool {
         || name
             .rsplit_once('.')
             .is_some_and(|(stem, ext)| matches!(ext, "part" | "old") && STEMS.contains(&stem))
+        || name.strip_suffix(".part").is_some_and(is_ours)
 }
 
 pub const DATA_MARKER: &str = ".open-shen-data";
@@ -172,6 +173,7 @@ mod tests {
                 && is_ours("ys-compass.part")
                 && is_ours("open-shen-client.part")
         );
+        assert!(is_ours(&format!("open-shen{EXE}.part")) && is_ours("open-shen-client.dll.part"));
         assert!(!is_ours("notes.old") && !is_ours("game.part"));
     }
 }

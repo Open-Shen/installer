@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -154,6 +154,12 @@ pub fn plan<'a>(
     Download { url, expect }
 }
 
+fn part_path(dest: &Path) -> PathBuf {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    part.into()
+}
+
 /// Streams `url` to `dest` via a .part file; `progress` gets (done, total) bytes.
 pub fn download(
     dl: &Download,
@@ -165,7 +171,7 @@ pub fn download(
         source,
     })?;
     let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
-    let part = dest.with_extension("part");
+    let part = part_path(dest);
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -250,6 +256,18 @@ mod tests {
         let dl = plan("https://x", Stream::Resources, LATEST, None);
         assert_eq!(dl.url, "https://x/resources/latest");
         assert!(dl.expect.is_none());
+    }
+
+    #[test]
+    fn part_keeps_the_whole_file_name() {
+        assert_eq!(
+            part_path(Path::new("d/a.tar.gz")),
+            Path::new("d/a.tar.gz.part")
+        );
+        assert_eq!(
+            part_path(Path::new("open-shen.exe")),
+            Path::new("open-shen.exe.part")
+        );
     }
 
     #[test]
