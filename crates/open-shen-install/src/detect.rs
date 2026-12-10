@@ -583,6 +583,12 @@ mod region_tests {
                 Some("[Other]\ncps=bilibili\n"),
                 Region::China,
             ),
+            (
+                "left-general",
+                "YuanShen.exe",
+                Some("[General]\n[Other]\ncps=bilibili\n"),
+                Region::China,
+            ),
         ];
         for (name, exe, ini, expected) in cases {
             let dir = game_folder(name, exe, ini);
