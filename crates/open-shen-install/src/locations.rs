@@ -1,7 +1,5 @@
 use std::path::PathBuf;
 
-#[cfg(not(windows))]
-pub use imp::write_wine_keys;
 pub use imp::{read, remove, write};
 
 /// Where an install is, as written for YS Compass and the offline client.
@@ -119,7 +117,7 @@ mod imp {
     }
 
     /// Writes our keys into the prefix's user.reg, replacing any earlier copy.
-    pub fn write_wine_keys(prefix: &Path, loc: &Locations) -> Result<(), Error> {
+    pub(super) fn write_wine_keys(prefix: &Path, loc: &Locations) -> Result<(), Error> {
         let mut values = vec![
             ("InstallDir", wine_path(&loc.install_dir)),
             ("UserDir", wine_path(&loc.user_dir)),
