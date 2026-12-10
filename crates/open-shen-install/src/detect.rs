@@ -520,67 +520,9 @@ mod linux {
     }
 }
 
-#[cfg(all(test, not(windows)))]
-mod tests {
+#[cfg(test)]
+mod region_tests {
     use super::*;
-
-    #[test]
-    fn parses_binary_shortcuts() {
-        let mut b = vec![0x00];
-        b.extend(b"shortcuts\0");
-        b.push(0x00);
-        b.extend(b"0\0");
-        b.push(0x02);
-        b.extend(b"appid\0");
-        b.extend(3_000_000_001u32.to_le_bytes());
-        b.push(0x01);
-        b.extend(b"Exe\0\"/games/Genshin Impact game/GenshinImpact.exe\"\0");
-        b.extend([0x08, 0x08]);
-        let found = linux::shortcuts(&b);
-        assert_eq!(
-            found,
-            vec![(
-                3_000_000_001,
-                "\"/games/Genshin Impact game/GenshinImpact.exe\"".into()
-            )]
-        );
-    }
-
-    #[test]
-    fn prefix_from_drive_c_needs_a_real_prefix() {
-        let root = std::env::temp_dir().join(format!("osi-pfx-{}", std::process::id()));
-        let game = root.join("pfx/drive_c/Games/Genshin");
-        std::fs::create_dir_all(&game).unwrap();
-        assert_eq!(prefix_from_drive_c(&game), None);
-        std::fs::write(root.join("pfx/user.reg"), "").unwrap();
-        assert_eq!(prefix_from_drive_c(&game), Some(root.join("pfx")));
-        assert_eq!(real_prefix(root.clone()), Some(root.join("pfx")));
-        assert_eq!(real_prefix(root.join("pfx")), Some(root.join("pfx")));
-        assert_eq!(real_prefix(root.join("pfx/drive_c")), None);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_duplicate_folder_fills_in_the_wine_prefix() {
-        let root = std::env::temp_dir().join(format!("osi-dedupe-{}", std::process::id()));
-        let game = root.join("game");
-        std::fs::create_dir_all(game.join("GenshinImpact_Data")).unwrap();
-        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
-        let candidate = |source, wine_prefix| Candidate {
-            game_dir: game.clone(),
-            source,
-            wine_prefix,
-        };
-
-        let found = dedupe(vec![
-            candidate(Source::Steam, None),
-            candidate(Source::Twintail, Some(root.join("pfx"))),
-        ]);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].source, Source::Steam);
-        assert_eq!(found[0].wine_prefix, Some(root.join("pfx")));
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     fn game_folder(name: &str, exe: &str, ini: Option<&str>) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("osi-region-{name}-{}", std::process::id()));
@@ -647,6 +589,69 @@ mod tests {
         std::fs::remove_file(dir.join("YuanShen.exe")).unwrap();
         assert_eq!(region(&dir), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_binary_shortcuts() {
+        let mut b = vec![0x00];
+        b.extend(b"shortcuts\0");
+        b.push(0x00);
+        b.extend(b"0\0");
+        b.push(0x02);
+        b.extend(b"appid\0");
+        b.extend(3_000_000_001u32.to_le_bytes());
+        b.push(0x01);
+        b.extend(b"Exe\0\"/games/Genshin Impact game/GenshinImpact.exe\"\0");
+        b.extend([0x08, 0x08]);
+        let found = linux::shortcuts(&b);
+        assert_eq!(
+            found,
+            vec![(
+                3_000_000_001,
+                "\"/games/Genshin Impact game/GenshinImpact.exe\"".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn prefix_from_drive_c_needs_a_real_prefix() {
+        let root = std::env::temp_dir().join(format!("osi-pfx-{}", std::process::id()));
+        let game = root.join("pfx/drive_c/Games/Genshin");
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(prefix_from_drive_c(&game), None);
+        std::fs::write(root.join("pfx/user.reg"), "").unwrap();
+        assert_eq!(prefix_from_drive_c(&game), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.clone()), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.join("pfx")), Some(root.join("pfx")));
+        assert_eq!(real_prefix(root.join("pfx/drive_c")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_duplicate_folder_fills_in_the_wine_prefix() {
+        let root = std::env::temp_dir().join(format!("osi-dedupe-{}", std::process::id()));
+        let game = root.join("game");
+        std::fs::create_dir_all(game.join("GenshinImpact_Data")).unwrap();
+        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
+        let candidate = |source, wine_prefix| Candidate {
+            game_dir: game.clone(),
+            source,
+            wine_prefix,
+        };
+
+        let found = dedupe(vec![
+            candidate(Source::Steam, None),
+            candidate(Source::Twintail, Some(root.join("pfx"))),
+        ]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source, Source::Steam);
+        assert_eq!(found[0].wine_prefix, Some(root.join("pfx")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
