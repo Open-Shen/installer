@@ -160,7 +160,7 @@ pub fn plan<'a>(
         .transpose()?;
     let concrete = expect.map_or(version, |r| r.version.as_str());
     // A leading dot rules out `..`, which a URL would resolve as a parent folder.
-    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
     if concrete.is_empty() || concrete.starts_with('.') || !concrete.chars().all(safe) {
         return Err(Error::BadVersion(concrete.to_owned()));
     }
@@ -417,7 +417,19 @@ mod tests {
 
     #[test]
     fn unsafe_versions_never_reach_a_url() {
-        for bad in ["../x", "..", "", "1.0?edition=patch", "1.0/2"] {
+        let bad = [
+            "../x",
+            "..",
+            ".",
+            ".hidden",
+            "",
+            "1.0?edition=patch",
+            "1.0/2",
+            "1.0 2",
+            "%2e%2e",
+            "1.\u{0663}",
+        ];
+        for bad in bad {
             let result = plan("https://x", Stream::Resources, bad, None);
             assert!(matches!(result, Err(Error::BadVersion(_))), "{bad:?}");
         }
@@ -427,6 +439,7 @@ mod tests {
         let result = plan("https://x", Stream::Resources, LATEST, Some(&m));
         assert!(matches!(result, Err(Error::BadVersion(_))));
         assert!(plan("https://x", Stream::Resources, "0.4.0-rc_1", None).is_ok());
+        assert!(plan("https://x", Stream::Resources, "0.5.0+build.3", None).is_ok());
     }
 
     #[test]
