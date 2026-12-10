@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -34,6 +34,56 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Copies through a temp file renamed over `dst`, so a link at `dst` is replaced, not followed.
+fn copy_atomic(src: &Path, dst: &Path) -> Result<(), Error> {
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        std::fs::copy(src, &tmp).map_err(fs_error("copy to", &tmp))?;
+        // Copying keeps Windows' read-only flag, which would then block the next repair.
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&tmp)?.permissions();
+            perms.set_readonly(false);
+            std::fs::set_permissions(&tmp, perms).map_err(fs_error("make writable", &tmp))?;
+        }
+        std::fs::rename(&tmp, dst).map_err(fs_error("move into", dst))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Renames, or copies and deletes when the two ends sit on different drives.
+fn move_file(src: &Path, dst: &Path) -> Result<(), Error> {
+    match std::fs::rename(src, dst) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_atomic(src, dst)?;
+            paths::remove_file_quiet(src)
+        }
+        result => result.map_err(fs_error("move into", dst)),
+    }
+}
+
+/// Refuses a Plugins or data folder that links out, say into a second install.
+fn refuse_outside_game(game: &Path, astro: &Path) -> Result<(), Error> {
+    let plugins = astro.parent().expect("Astrolabe.dll sits in Plugins");
+    let real = match plugins.canonicalize() {
+        Ok(real) => real,
+        // Nothing to follow, and writing into it fails on its own.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(fs_error("resolve", plugins)(e)),
+    };
+    let game = game.canonicalize().map_err(fs_error("resolve", game))?;
+    if !real.starts_with(&game) {
+        return Err(Error::OutsideGame(plugins.to_path_buf()));
+    }
+
+    Ok(())
+}
+
 /// Moves the original an older install left in Plugins to where the client looks for it.
 fn migrate(
     astro: &Path,
@@ -44,7 +94,7 @@ fn migrate(
     let legacy = astro.with_file_name(LEGACY_ORIGINAL);
     if legacy.is_file() {
         if !orig.is_file() {
-            std::fs::rename(&legacy, orig).map_err(fs_error("move", &legacy))?;
+            move_file(&legacy, orig)?;
             log(
                 report,
                 format!("Moved {} to {}", legacy.display(), orig.display()),
@@ -73,6 +123,7 @@ pub fn patch_game(
     report: &dyn Fn(Note),
 ) -> Result<String, Error> {
     let astro = paths::astrolabe(game).ok_or(Error::NotAGame)?;
+    refuse_outside_game(game, &astro)?;
     let orig = game.join(ORIGINAL);
     let new_sha = sha256_file(client).map_err(fs_error("read the downloaded client", client))?;
     let current = if astro.is_file() {
@@ -96,6 +147,7 @@ pub fn patch_game(
     }
 
     migrate(&astro, &orig, install_dir, report)?;
+    let backup = install_dir.join(ORIGINAL);
     if current.is_none() {
         if !orig.is_file() {
             warn(report, "The game has no Astrolabe.dll to back up");
@@ -107,17 +159,16 @@ pub fn patch_game(
         );
     } else if !ours && !(orig.is_file() && prior.is_none()) {
         // Fresh install, or a game update put its own dll back: either way it's the original.
-        std::fs::copy(&astro, &orig).map_err(fs_error("copy to", &orig))?;
+        copy_atomic(&astro, &orig)?;
         log(
             report,
             format!("Copied the game's Astrolabe.dll to {}", orig.display()),
         );
     }
     if orig.is_file() {
-        let backup = install_dir.join(ORIGINAL);
-        std::fs::copy(&orig, &backup).map_err(fs_error("back up to", &backup))?;
+        copy_atomic(&orig, &backup)?;
     }
-    std::fs::copy(client, &astro).map_err(fs_error("write", &astro))?;
+    copy_atomic(client, &astro)?;
     log(
         report,
         format!("Installed the client as {}", astro.display()),
@@ -139,6 +190,7 @@ pub fn restore_game(
         );
         return Ok(());
     };
+    refuse_outside_game(game, &astro)?;
     let orig = game.join(ORIGINAL);
     migrate(&astro, &orig, install_dir, report)?;
     if let Some(sha) = client_sha
@@ -156,9 +208,9 @@ pub fn restore_game(
     }
     let backup = install_dir.join(ORIGINAL);
     if orig.is_file() {
-        std::fs::rename(&orig, &astro).map_err(fs_error("restore", &astro))?;
+        move_file(&orig, &astro)?;
     } else if backup.is_file() {
-        std::fs::copy(&backup, &astro).map_err(fs_error("restore", &astro))?;
+        copy_atomic(&backup, &astro)?;
     } else {
         warn(
             report,
@@ -270,6 +322,73 @@ mod tests {
         restore_game(&game, &root, Some("not-the-current-hash"), &quiet).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"original");
         assert!(!orig.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn patch_handles_a_yuanshen_install() {
+        let root = std::env::temp_dir().join(format!("osi-cn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("game");
+        let astro = game.join("YuanShen_Data/Plugins/Astrolabe.dll");
+        std::fs::create_dir_all(astro.parent().unwrap()).unwrap();
+        std::fs::write(game.join("YuanShen.exe"), b"").unwrap();
+        std::fs::write(&astro, b"original").unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+
+        patch_game(&game, &client, &root, None, &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"mod");
+        assert_eq!(
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
+            b"original"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_refuses_a_plugins_folder_linked_into_another_game() {
+        let root = std::env::temp_dir().join(format!("osi-link-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let other = root.join("other/Plugins");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("Astrolabe.dll"), b"other's").unwrap();
+        let game = root.join("game");
+        std::fs::create_dir_all(game.join("GenshinImpact_Data")).unwrap();
+        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
+        std::os::unix::fs::symlink(&other, game.join("GenshinImpact_Data/Plugins")).unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+
+        let result = patch_game(&game, &client, &root, None, &quiet);
+        assert!(matches!(result, Err(Error::OutsideGame(_))), "{result:?}");
+        assert_eq!(
+            std::fs::read(other.join("Astrolabe.dll")).unwrap(),
+            b"other's"
+        );
+        assert!(!game.join("AstrolabeOrig.dll").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_replaces_a_linked_astrolabe_instead_of_writing_through_it() {
+        let root = std::env::temp_dir().join(format!("osi-link-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = fake_game(&root);
+        let astro = paths::astrolabe(&game).unwrap();
+        let shared = root.join("shared.dll");
+        std::fs::write(&shared, b"original").unwrap();
+        std::fs::remove_file(&astro).unwrap();
+        std::os::unix::fs::symlink(&shared, &astro).unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+
+        patch_game(&game, &client, &root, None, &quiet).unwrap();
+        assert_eq!(std::fs::read(&shared).unwrap(), b"original");
+        assert_eq!(std::fs::read(&astro).unwrap(), b"mod");
+        assert!(!astro.symlink_metadata().unwrap().is_symlink());
         std::fs::remove_dir_all(root).unwrap();
     }
 

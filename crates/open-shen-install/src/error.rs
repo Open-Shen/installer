@@ -47,6 +47,11 @@ pub enum Error {
         .1.display()
     )]
     TwoOriginals(PathBuf, PathBuf),
+    #[error(
+        "{} leads outside the game folder, so we won't write there",
+        .0.display()
+    )]
+    OutsideGame(PathBuf),
     #[cfg(not(windows))]
     #[error("{} is not a Wine registry file", .0.display())]
     NotWineRegistry(PathBuf),
