@@ -81,7 +81,8 @@ pub fn region(game_dir: &Path) -> Option<Region> {
 
     let bytes = std::fs::read(game_dir.join("config.ini")).unwrap_or_default();
     let ini = String::from_utf8_lossy(&bytes);
-    let bilibili = general_value(&ini, "cps") == Some("bilibili")
+    let bilibili = general_value(&ini, "cps")
+        .is_some_and(|cps| cps.eq_ignore_ascii_case("bilibili"))
         || general_value(&ini, "channel") == Some("14");
     Some(if bilibili {
         Region::Bilibili
@@ -562,6 +563,12 @@ mod region_tests {
                 "bili-cps",
                 "YuanShen.exe",
                 Some("\u{feff}[General]\r\ncps = bilibili\r\n"),
+                Region::Bilibili,
+            ),
+            (
+                "bili-case",
+                "YuanShen.exe",
+                Some("[General]\ncps=Bilibili\n"),
                 Region::Bilibili,
             ),
             (
