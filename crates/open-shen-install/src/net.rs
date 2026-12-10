@@ -217,7 +217,11 @@ pub fn download(
         let _ = std::fs::remove_file(&old);
         std::fs::rename(dest, &old).is_ok()
     };
-    std::fs::rename(&part, dest).map_err(fs_error("move into", dest))?;
+    std::fs::rename(&part, dest)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&part);
+        })
+        .map_err(fs_error("move into", dest))?;
     if aside {
         // Still running if this fails; the next update or uninstall gets it.
         let _ = std::fs::remove_file(&old);
@@ -236,6 +240,41 @@ mod tests {
                 {"version":"0.3.2","sha256":"bb","size":3,"future_field":true}]}"#,
         )
         .unwrap()
+    }
+
+    /// Serves `body` to one request on a free local port and returns its URL.
+    fn serve(body: Vec<u8>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        url
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("osi-net-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn failed_move_removes_the_part() {
+        let dir = scratch("move");
+        let dest = dir.join("busy");
+        std::fs::create_dir_all(dest.join("inside")).unwrap();
+        let dl = Download {
+            url: serve(b"hi".to_vec()),
+            expect: None,
+        };
+        let result = download(&dl, &dest, |_, _| {});
+        assert!(matches!(result, Err(Error::File { .. })), "{result:?}");
+        assert!(!part_path(&dest).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
