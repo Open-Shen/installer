@@ -336,7 +336,7 @@ fn run_step(
                 patch_game_elevating(game, &staged, &c.install_dir, client_sha.as_deref(), report)?;
             *client_sha = Some(new_sha);
             write_state(c, client_sha, wine_prefix)?;
-            system::remove_file_quiet(&staged)
+            Ok(paths::remove_file_quiet(&staged)?)
         }
         Step::CopyInstaller => {
             let me = std::env::current_exe()?;
@@ -539,7 +539,7 @@ fn remove_install_dir(dir: &Path, report: Report) -> Result<()> {
             deferred = Some(path);
             continue;
         }
-        match system::remove_file_quiet(&path) {
+        match paths::remove_file_quiet(&path) {
             // A running server or YS Compass keeps its exe locked on Windows.
             Err(e) if cfg!(windows) => warn(
                 report,
@@ -551,7 +551,7 @@ fn remove_install_dir(dir: &Path, report: Report) -> Result<()> {
             r => r?,
         }
     }
-    system::remove_file_quiet(&paths::state_file(dir))?;
+    paths::remove_file_quiet(&paths::state_file(dir))?;
     // Best effort from here: the state is gone, so failing now would strand a half-uninstall.
     if let Some(exe) = deferred {
         log(

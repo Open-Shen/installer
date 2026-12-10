@@ -139,7 +139,7 @@ pub fn game_dir_from_pick(path: &Path) -> Option<PathBuf> {
     game_data_dir(&dir).map(|_| dir)
 }
 
-pub(crate) fn remove_file_quiet(path: &Path) -> Result<(), Error> {
+pub fn remove_file_quiet(path: &Path) -> Result<(), Error> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fs_error("delete", path)(e)),
         _ => Ok(()),

@@ -1,15 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
-
-pub fn remove_file_quiet(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("delete {}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
+use anyhow::Result;
 
 pub fn make_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -55,7 +46,7 @@ mod imp {
     }
 
     pub fn remove_shortcut() -> Result<()> {
-        super::remove_file_quiet(&shortcut_path())
+        Ok(paths::remove_file_quiet(&shortcut_path())?)
     }
 
     pub fn add_to_programs(installer: &Path, install_dir: &Path) -> Result<()> {
@@ -231,7 +222,7 @@ mod imp {
     }
 
     pub fn remove_shortcut() -> Result<()> {
-        super::remove_file_quiet(&desktop_entry())
+        Ok(paths::remove_file_quiet(&desktop_entry())?)
     }
 
     pub fn add_to_programs(_installer: &Path, _install_dir: &Path) -> Result<()> {
@@ -264,7 +255,7 @@ mod imp {
     }
 
     pub fn delete_after_exit(exe: &Path, dir: &Path) -> Result<()> {
-        super::remove_file_quiet(exe)?;
+        paths::remove_file_quiet(exe)?;
         let _ = std::fs::remove_dir(dir);
         Ok(())
     }
