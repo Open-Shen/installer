@@ -1,6 +1,6 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -10,19 +10,29 @@ use crate::config::{Config, Edition, LATEST};
 use crate::error::{Error, fs_error};
 use crate::paths;
 
+static USER_AGENT: OnceLock<String> = OnceLock::new();
+
 static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
-        .user_agent(format!(
+    let user_agent = USER_AGENT.get_or_init(|| {
+        format!(
             "open-shen-installer/{} ({}-{})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH
-        ))
+        )
+    });
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .user_agent(user_agent.clone())
         .build()
         .into()
 });
+
+/// Sets the HTTP user agent, refused once it's set or the first request has gone out.
+pub fn set_user_agent(user_agent: String) -> Result<(), String> {
+    USER_AGENT.set(user_agent)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stream {
