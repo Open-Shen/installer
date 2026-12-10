@@ -7,6 +7,7 @@ use crate::error::{Error, fs_error};
 use crate::paths;
 
 /// A line for the caller's log.
+#[derive(Debug)]
 pub enum Note {
     Log(String),
     /// Something went sideways but the swap carried on.
