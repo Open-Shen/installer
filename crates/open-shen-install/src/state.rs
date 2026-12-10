@@ -23,7 +23,9 @@ pub fn read(install_dir: &Path) -> Option<State> {
 
 pub fn write(state: &State) -> Result<(), Error> {
     let file = paths::state_file(&state.config.install_dir);
-    std::fs::write(&file, toml::to_string(state)?).map_err(fs_error("write", &file))
+    let tmp = file.with_extension("toml.tmp");
+    std::fs::write(&tmp, toml::to_string(state)?).map_err(fs_error("write", &tmp))?;
+    std::fs::rename(&tmp, &file).map_err(fs_error("write", &file))
 }
 
 /// The existing install, found through the registry keys or the default folder.
