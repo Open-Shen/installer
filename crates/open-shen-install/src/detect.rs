@@ -38,16 +38,21 @@ struct Candidate {
 
 /// Every valid game install, launchers before guessed folders, each folder once.
 pub fn find_games() -> Vec<GameInstall> {
+    dedupe(candidates())
+}
+
+fn dedupe(candidates: Vec<Candidate>) -> Vec<GameInstall> {
     let mut found: Vec<GameInstall> = Vec::new();
-    for candidate in candidates() {
+    for candidate in candidates {
         let Some(region) = region(&candidate.game_dir) else {
             continue;
         };
 
-        if found
-            .iter()
-            .any(|game| same_dir(&game.game_dir, &candidate.game_dir))
-        {
+        let duplicate = found
+            .iter_mut()
+            .find(|game| same_dir(&game.game_dir, &candidate.game_dir));
+        if let Some(game) = duplicate {
+            game.wine_prefix = game.wine_prefix.take().or(candidate.wine_prefix);
             continue;
         }
 
@@ -522,6 +527,28 @@ mod tests {
         assert_eq!(real_prefix(root.clone()), Some(root.join("pfx")));
         assert_eq!(real_prefix(root.join("pfx")), Some(root.join("pfx")));
         assert_eq!(real_prefix(root.join("pfx/drive_c")), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_duplicate_folder_fills_in_the_wine_prefix() {
+        let root = std::env::temp_dir().join(format!("osi-dedupe-{}", std::process::id()));
+        let game = root.join("game");
+        std::fs::create_dir_all(game.join("GenshinImpact_Data")).unwrap();
+        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
+        let candidate = |source, wine_prefix| Candidate {
+            game_dir: game.clone(),
+            source,
+            wine_prefix,
+        };
+
+        let found = dedupe(vec![
+            candidate(Source::Steam, None),
+            candidate(Source::Twintail, Some(root.join("pfx"))),
+        ]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source, Source::Steam);
+        assert_eq!(found[0].wine_prefix, Some(root.join("pfx")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
