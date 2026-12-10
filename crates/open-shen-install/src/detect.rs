@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::paths;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Region {
     Global,
     /// CN and Bilibili both run `YuanShen.exe`; their `config.ini` tells them apart.
