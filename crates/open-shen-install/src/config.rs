@@ -160,7 +160,6 @@ pub enum Opt {
     Registry,
 }
 
-// Keep in sync with the option labels in the installer's src/ui/customize.rs.
 const REQ_PATCH: &str = "Requires 'Patch the game'";
 const REQ_SERVER: &str = "Requires 'Install the server'";
 const REQ_LAUNCHER: &str = "Requires 'Install launcher'";

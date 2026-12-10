@@ -827,3 +827,23 @@ impl Render for CustomizeView {
             .child(footer)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn requirement_reasons_name_real_option_labels() {
+        let config = include_str!("../../crates/open-shen-install/src/config.rs");
+        let labels: Vec<&str> = config
+            .split("\"Requires '")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('\'').expect("reason closes its quote")])
+            .collect();
+        assert_eq!(labels.len(), 5);
+        for label in labels {
+            assert!(
+                include_str!("customize.rs").contains(&format!("\"{label}\",")),
+                "{label}"
+            );
+        }
+    }
+}
