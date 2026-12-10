@@ -17,6 +17,7 @@ mod imp {
 
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::types::ToRegValue;
 
     use super::Locations;
     use crate::Error;
@@ -27,17 +28,22 @@ mod imp {
         RegKey::predef(HKEY_CURRENT_USER)
     }
 
+    fn set(key: &RegKey, name: &'static str, value: &impl ToRegValue) -> Result<(), Error> {
+        key.set_value(name, value)
+            .map_err(|source| Error::SetValue { name, source })
+    }
+
     pub fn write(loc: &Locations, _wine_prefix: Option<&Path>) -> Result<(), Error> {
-        let (key, _) = hkcu().create_subkey(KEY).map_err(Error::Registry)?;
-        key.set_value("InstallDir", &loc.install_dir.as_os_str())?;
-        key.set_value("UserDir", &loc.user_dir.as_os_str())?;
+        let (key, _) = hkcu().create_subkey(KEY).map_err(Error::CreateKey)?;
+        set(&key, "InstallDir", &loc.install_dir.as_os_str())?;
+        set(&key, "UserDir", &loc.user_dir.as_os_str())?;
         match &loc.game_dir {
-            Some(dir) => key.set_value("GameDir", &dir.as_os_str())?,
+            Some(dir) => set(&key, "GameDir", &dir.as_os_str())?,
             None => {
                 let _ = key.delete_value("GameDir");
             }
         }
-        key.set_value("Version", &loc.version)?;
+        set(&key, "Version", &loc.version)?;
         Ok(())
     }
 

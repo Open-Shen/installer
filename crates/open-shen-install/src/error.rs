@@ -57,7 +57,14 @@ pub enum Error {
     NotWineRegistry(PathBuf),
     #[cfg(windows)]
     #[error("create HKCU\\Software\\Open Shen")]
-    Registry(#[source] io::Error),
+    CreateKey(#[source] io::Error),
+    #[cfg(windows)]
+    #[error("write {name} under HKCU\\Software\\Open Shen")]
+    SetValue {
+        name: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub(crate) fn fs_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
