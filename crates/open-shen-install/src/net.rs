@@ -233,6 +233,9 @@ pub fn download(
         Some(r) if !r.sha256.eq_ignore_ascii_case(&hash) => Err(Error::Checksum {
             url: dl.url.clone(),
         }),
+        None if done == 0 => Err(Error::Empty {
+            url: dl.url.clone(),
+        }),
         _ => Ok(()),
     });
     if let Err(e) = verdict {
@@ -321,6 +324,20 @@ mod tests {
         };
         download(&dl, &dest, |_, _| ControlFlow::Continue(())).unwrap();
         assert!(!legacy.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_unverified_body_is_refused() {
+        let dir = scratch("empty");
+        let dest = dir.join("resources.zip");
+        let dl = Download {
+            url: serve(Vec::new()),
+            expect: None,
+        };
+        let result = download(&dl, &dest, |_, _| ControlFlow::Continue(()));
+        assert!(matches!(result, Err(Error::Empty { .. })), "{result:?}");
+        assert!(!part_path(&dest).exists() && !dest.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

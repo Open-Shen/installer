@@ -30,6 +30,8 @@ pub enum Error {
     Size { url: String, got: u64, want: u64 },
     #[error("{url} failed its checksum")]
     Checksum { url: String },
+    #[error("{url} sent an empty file")]
+    Empty { url: String },
     #[error("version {version} of the {what} isn't in its manifest")]
     NotInManifest { what: &'static str, version: String },
     #[error("{0:?} isn't a valid version")]
