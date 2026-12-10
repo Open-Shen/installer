@@ -157,9 +157,7 @@ impl InstallerView {
         });
         let detect = cx.spawn_in(window, async move |this, cx| {
             let found = cx
-                .background_spawn(async {
-                    detect::find_games().into_iter().next().map(|g| g.game_dir)
-                })
+                .background_spawn(async { detect::find_game().map(|g| g.game_dir) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.detection_done(found, window, cx)

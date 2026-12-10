@@ -36,6 +36,11 @@ struct Candidate {
     wine_prefix: Option<PathBuf>,
 }
 
+/// The first valid game install, launchers before guessed folders.
+pub fn find_game() -> Option<GameInstall> {
+    candidates().into_iter().find_map(validate)
+}
+
 /// Every valid game install, launchers before guessed folders, each folder once.
 pub fn find_games() -> Vec<GameInstall> {
     dedupe(candidates())
@@ -43,28 +48,26 @@ pub fn find_games() -> Vec<GameInstall> {
 
 fn dedupe(candidates: Vec<Candidate>) -> Vec<GameInstall> {
     let mut found: Vec<GameInstall> = Vec::new();
-    for candidate in candidates {
-        let Some(region) = region(&candidate.game_dir) else {
-            continue;
-        };
-
+    for install in candidates.into_iter().filter_map(validate) {
         let duplicate = found
             .iter_mut()
-            .find(|game| same_dir(&game.game_dir, &candidate.game_dir));
-        if let Some(game) = duplicate {
-            game.wine_prefix = game.wine_prefix.take().or(candidate.wine_prefix);
-            continue;
+            .find(|game| same_dir(&game.game_dir, &install.game_dir));
+        match duplicate {
+            Some(game) => game.wine_prefix = game.wine_prefix.take().or(install.wine_prefix),
+            None => found.push(install),
         }
-
-        found.push(GameInstall {
-            game_dir: candidate.game_dir,
-            region,
-            source: candidate.source,
-            wine_prefix: candidate.wine_prefix,
-        });
     }
 
     found
+}
+
+fn validate(candidate: Candidate) -> Option<GameInstall> {
+    Some(GameInstall {
+        region: region(&candidate.game_dir)?,
+        game_dir: candidate.game_dir,
+        source: candidate.source,
+        wine_prefix: candidate.wine_prefix,
+    })
 }
 
 fn region(game_dir: &Path) -> Option<Region> {
