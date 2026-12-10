@@ -1,4 +1,5 @@
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
@@ -177,11 +178,11 @@ fn part_path(dest: &Path) -> PathBuf {
     part.into()
 }
 
-/// Streams `url` to `dest` via a .part file; `progress` gets (done, total) bytes.
+/// Streams `url` to `dest` via a .part file; `progress` gets (done, total) bytes and can cancel.
 pub fn download(
     dl: &Download,
     dest: &Path,
-    mut progress: impl FnMut(u64, Option<u64>),
+    mut progress: impl FnMut(u64, Option<u64>) -> ControlFlow<()>,
 ) -> Result<String, Error> {
     let mut resp = AGENT.get(&dl.url).call().map_err(|source| Error::Request {
         url: dl.url.clone(),
@@ -197,7 +198,7 @@ pub fn download(
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut done = 0u64;
-    let result = (|| -> io::Result<()> {
+    let result = (|| -> Result<(), Error> {
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -206,14 +207,16 @@ pub fn download(
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n])?;
             done += n as u64;
-            progress(done, total);
+            if progress(done, total).is_break() {
+                return Err(Error::Cancelled);
+            }
         }
         file.sync_all()?;
         Ok(())
     })();
     drop(file);
     let hash = format!("{:x}", hasher.finalize());
-    let verdict = result.map_err(Error::from).and_then(|()| match dl.expect {
+    let verdict = result.and_then(|()| match dl.expect {
         Some(r) if r.size != done => Err(Error::Size {
             url: dl.url.clone(),
             got: done,
@@ -288,9 +291,23 @@ mod tests {
             url: serve(b"hi".to_vec()),
             expect: None,
         };
-        let result = download(&dl, &dest, |_, _| {});
+        let result = download(&dl, &dest, |_, _| ControlFlow::Continue(()));
         assert!(matches!(result, Err(Error::File { .. })), "{result:?}");
         assert!(!part_path(&dest).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_and_removes_the_part() {
+        let dir = scratch("cancel");
+        let dest = dir.join("big.zip");
+        let dl = Download {
+            url: serve(vec![0; 1 << 20]),
+            expect: None,
+        };
+        let result = download(&dl, &dest, |_, _| ControlFlow::Break(()));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert!(!part_path(&dest).exists() && !dest.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

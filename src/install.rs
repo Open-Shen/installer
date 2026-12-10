@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -308,6 +309,7 @@ fn run_step(
                 if let Some(total) = total.filter(|t| *t > 0) {
                     report(Event::Fraction(done as f32 / total as f32));
                 }
+                ControlFlow::Continue(())
             })?;
             log(report, format!("Saved {} (sha256 {hash})", dest.display()));
             if matches!(stream, Stream::Bin | Stream::Compass) {

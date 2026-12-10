@@ -34,6 +34,8 @@ pub enum Error {
     NotInManifest { what: &'static str, version: String },
     #[error("{0:?} isn't a valid version")]
     BadVersion(String),
+    #[error("download cancelled")]
+    Cancelled,
     #[error(transparent)]
     Toml(#[from] toml::ser::Error),
     #[error("the game folder has no GenshinImpact_Data or YuanShen_Data")]
