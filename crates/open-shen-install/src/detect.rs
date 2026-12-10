@@ -7,7 +7,7 @@ use crate::paths;
 pub enum Region {
     Global,
     China,
-    /// Runs the CN build under its own HoYoPlay launcher.
+    /// The CN build, distributed through Bilibili's HoYoPlay channel.
     Bilibili,
 }
 
