@@ -332,13 +332,19 @@ fn run_step(
                 .as_deref()
                 .expect("resolve() requires a game folder to patch");
             let staged = client_staging(&c.install_dir);
+            if writes_server(c) {
+                // Only a moved Wine prefix gets here with a drop, and Wine never needs UAC.
+                let old_prefix = prior.and_then(|p| p.wine_prefix.as_deref());
+                restore_key(c, prior, wine_prefix).apply(&c.install_dir, old_prefix, report)?;
+            }
+            let (server, prefix) = patch_key(c, prior, wine_prefix);
             let new_sha = patch_game_elevating(
                 game,
                 &staged,
                 &c.install_dir,
                 client_sha.as_deref(),
-                &ServerKey::for_config(c),
-                wine_prefix,
+                &server,
+                prefix,
                 report,
             )?;
             *client_sha = Some(new_sha);
@@ -412,15 +418,12 @@ pub enum ServerKey {
     Drop(PathBuf),
 }
 
-impl ServerKey {
-    fn for_config(c: &Config) -> Self {
-        if c.patch_game && c.edition == Edition::Offline && c.registry {
-            Self::Write(c.user_dir.clone())
-        } else {
-            Self::Drop(c.install_dir.clone())
-        }
-    }
+/// Only the offline edition with install locations points the client at the server.
+fn writes_server(c: &Config) -> bool {
+    c.patch_game && c.edition == Edition::Offline && c.registry
+}
 
+impl ServerKey {
     /// The trailing arguments of `__patch` and `__restore`.
     fn to_args(&self) -> Vec<String> {
         match self {
@@ -484,13 +487,28 @@ impl ServerKey {
     }
 }
 
-/// A repair's restore keeps the values only when its patch step rewrites them in the same prefix.
+/// Drops what the last install wrote, in its prefix, unless this one rewrites them in place.
 fn restore_key(c: &Config, prior: Option<&State>, wine_prefix: Option<&Path>) -> ServerKey {
-    let same_prefix = prior.and_then(|p| p.wine_prefix.as_deref()) == wine_prefix;
-    let owner = prior.map_or(&c.install_dir, |p| &p.config.install_dir);
-    match ServerKey::for_config(c) {
-        ServerKey::Write(_) if same_prefix => ServerKey::Keep,
-        _ => ServerKey::Drop(owner.clone()),
+    match prior.filter(|p| writes_server(&p.config)) {
+        Some(p) if !(writes_server(c) && p.wine_prefix.as_deref() == wine_prefix) => {
+            ServerKey::Drop(p.config.install_dir.clone())
+        }
+        _ => ServerKey::Keep,
+    }
+}
+
+/// The patch step's key and the prefix it goes to; drops happen where the last install wrote.
+fn patch_key<'a>(
+    c: &Config,
+    prior: Option<&'a State>,
+    wine_prefix: Option<&'a Path>,
+) -> (ServerKey, Option<&'a Path>) {
+    if writes_server(c) {
+        return (ServerKey::Write(c.user_dir.clone()), wine_prefix);
+    }
+    match restore_key(c, prior, wine_prefix) {
+        ServerKey::Keep => (ServerKey::Keep, None),
+        drop => (drop, prior.and_then(|p| p.wine_prefix.as_deref())),
     }
 }
 
@@ -601,7 +619,11 @@ pub fn uninstall(state: &State, purge_user_data: bool, report: Report) -> Result
             "Restoring the game",
             Box::new(move || {
                 let prefix = state.wine_prefix.as_deref();
-                let server = ServerKey::Drop(c.install_dir.clone());
+                let server = if writes_server(c) {
+                    ServerKey::Drop(c.install_dir.clone())
+                } else {
+                    ServerKey::Keep
+                };
                 restore_game_elevating(game, &c.install_dir, sha, &server, prefix, report)
             }),
         ));
@@ -898,10 +920,7 @@ mod tests {
             ..Config::default()
         }
         .normalized();
-        assert_eq!(
-            ServerKey::for_config(&offline),
-            ServerKey::Write("/data".into())
-        );
+        assert!(writes_server(&offline));
         let patch = Config {
             edition: Edition::Patch,
             ..offline.clone()
@@ -917,11 +936,7 @@ mod tests {
         }
         .normalized();
         for c in [patch, no_registry, no_patching] {
-            assert_eq!(
-                ServerKey::for_config(&c),
-                ServerKey::Drop(c.install_dir.clone()),
-                "{c:?}"
-            );
+            assert!(!writes_server(&c), "{c:?}");
         }
     }
 
@@ -959,6 +974,48 @@ mod tests {
             ..offline
         };
         assert_eq!(restore_key(&patch, Some(&prior), pfx), drop);
+    }
+
+    #[test]
+    fn patch_step_drops_where_the_last_install_wrote() {
+        let wrote = State {
+            config: Config {
+                install_dir: "/old".into(),
+                ..Config::default()
+            },
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        let pfx = Some(Path::new("/pfx"));
+        let offline = Config {
+            user_dir: "/data".into(),
+            ..Config::default()
+        };
+        let write = (ServerKey::Write("/data".into()), pfx);
+        assert_eq!(patch_key(&offline, Some(&wrote), pfx), write);
+        assert_eq!(patch_key(&offline, None, pfx), write);
+        // No install locations means no prefix found this time.
+        let no_registry = Config {
+            registry: false,
+            ..offline.clone()
+        }
+        .normalized();
+        let drop = (ServerKey::Drop("/old".into()), pfx);
+        assert_eq!(patch_key(&no_registry, Some(&wrote), None), drop);
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline
+        };
+        assert_eq!(patch_key(&patch, Some(&wrote), pfx), drop);
+        assert_eq!(patch_key(&patch, None, pfx), (ServerKey::Keep, None));
+        let never_wrote = State {
+            config: patch.clone(),
+            ..wrote
+        };
+        assert_eq!(
+            patch_key(&patch, Some(&never_wrote), pfx),
+            (ServerKey::Keep, None)
+        );
     }
 
     #[test]
