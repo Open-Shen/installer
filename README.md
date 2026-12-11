@@ -106,11 +106,12 @@ writable by the user. Every install or repair with the offline edition writes th
 patches the game, with `ServerSha256` the lowercase SHA-256 of the installed `open-shen.exe`. A
 repair that leaves the offline edition, and uninstall, delete them before they restore the game,
 then the key once it is empty. They are only deleted while `ServerPath` points into that install's
-`install_dir`, so a second install's values stay.
+`install_dir`, so a second install's values stay. Any other install that replaces the server,
+such as the `server-only` preset, rewrites `ServerSha256` of values that still point at it.
 
 The game folder needs administrator rights when it sits under Program Files, and the HKLM values do
-when they change; only the patch and restore steps ask for UAC, through a re-launch of the
-installer. The elevated step changes only the game folder and HKLM; when it fails, it leaves its
+when they change; only the patch, restore and server hash steps ask for UAC, through a re-launch
+of the installer. The elevated step changes only the game folder and HKLM; when it fails, it leaves its
 error in a new temp file that the installer reads and reports.
 
 On Linux the installer edits `user.reg` and `system.reg` directly. A `wineserver` still running in
