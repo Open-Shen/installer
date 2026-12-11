@@ -26,23 +26,50 @@ pub fn place(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut written = Vec::new();
     for name in ["server", "password"] {
         let path = dir.join(format!("{name}.der"));
-        if !exists(dir, name) && write(dir, &path, &generate()?)? {
+        let pem = dir.join(format!("{name}.pem")).exists();
+        if !pem && !intact(&path)? && write(dir, &path, &generate()?)? {
             written.push(path);
         }
     }
     for (id, der) in CLIENT_KEYS {
         let path = client.join(format!("{id}.der"));
-        if !exists(&client, id) && write(dir, &path, der)? {
+        let pem = client.join(format!("{id}.pem")).exists();
+        if !pem && !intact(&path)? && write(dir, &path, der)? {
             written.push(path);
         }
     }
     Ok(written)
 }
 
-fn exists(dir: &Path, stem: &str) -> bool {
-    ["der", "pem"]
-        .iter()
-        .any(|ext| dir.join(format!("{stem}.{ext}")).exists())
+/// Is the `.der` at `path` whole? One a crash left empty or cut off is deleted to be redone.
+fn intact(path: &Path) -> Result<bool, Error> {
+    let der = match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        r => r.map_err(fs_error("read", path))?,
+    };
+    // Every key format is one DER SEQUENCE, and the server reads PEM under any name.
+    if whole_der(&der) || der.starts_with(b"-----BEGIN") {
+        return Ok(true);
+    }
+    crate::paths::remove_file_quiet(path)?;
+    Ok(false)
+}
+
+/// Is `der` exactly one DER SEQUENCE, length and all?
+fn whole_der(der: &[u8]) -> bool {
+    let (header, body) = match der {
+        [0x30, n @ 0..=0x7f, ..] => (2, usize::from(*n)),
+        [0x30, n @ 0x81..=0x84, rest @ ..] => {
+            let count = usize::from(n - 0x80);
+            let Some(len) = rest.get(..count) else {
+                return false;
+            };
+            let body = len.iter().fold(0, |sum, &b| sum << 8 | usize::from(b));
+            (2 + count, body)
+        }
+        _ => return false,
+    };
+    der.len() == header + body
 }
 
 /// A fresh RSA-2048 key with e = 65537, as PKCS#8 DER.
@@ -81,7 +108,9 @@ fn write_new(path: &Path, der: &[u8]) -> std::io::Result<()> {
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(der)
+    let mut file = options.open(path)?;
+    file.write_all(der)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -153,11 +182,33 @@ mod tests {
     }
 
     #[test]
+    fn a_key_a_crash_cut_short_is_written_again() {
+        let root = scratch("damaged");
+        let dir = dir(&root);
+        place(&dir).unwrap();
+        let server = std::fs::read(dir.join("server.der")).unwrap();
+        std::fs::write(dir.join("server.der"), b"").unwrap();
+        std::fs::write(dir.join("password.der"), &server[..server.len() / 2]).unwrap();
+        std::fs::write(dir.join("client/4.der"), b"").unwrap();
+        let mut written = place(&dir).unwrap();
+        written.sort();
+        let want = ["client/4.der", "password.der", "server.der"].map(|n| dir.join(n));
+        assert_eq!(written, want);
+        PrivateKey::from_pkcs8_der(&std::fs::read(dir.join("password.der")).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("client/4.der")).unwrap(),
+            CLIENT_KEYS[2].1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn keys_already_there_are_kept() {
         let root = scratch("keep");
         let dir = dir(&root);
         std::fs::create_dir_all(dir.join("client")).unwrap();
-        std::fs::write(dir.join("server.der"), b"mine").unwrap();
+        let mine = [0x30, 2, 5, 0];
+        std::fs::write(dir.join("server.der"), mine).unwrap();
         std::fs::write(dir.join("password.pem"), b"mine").unwrap();
         std::fs::write(dir.join("client/3.pem"), b"mine").unwrap();
         assert!(!write(&dir, &dir.join("server.der"), b"ours").unwrap());
@@ -168,7 +219,7 @@ mod tests {
             .collect();
         let want = ["client/2.der", "client/4.der", "client/5.der"].map(Path::new);
         assert_eq!(names, want);
-        assert_eq!(std::fs::read(dir.join("server.der")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(dir.join("server.der")).unwrap(), mine);
         assert!(!dir.join("password.der").exists() && !dir.join("client/3.der").exists());
         let server = std::fs::read(dir.join("server.der")).unwrap();
         assert!(place(&dir).unwrap().is_empty());
