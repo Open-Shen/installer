@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use open_shen_install::astrolabe::{self, Note};
 use open_shen_install::config::{Config, Edition};
-use open_shen_install::locations::{self, Locations};
+use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, State};
 use open_shen_install::{detect, paths};
@@ -269,7 +269,16 @@ fn run_step(
             let old = stale_game(prior, c).expect("planned only when a previous game is stale");
             // The backup sits in the folder that patched it, which a repair may have moved.
             let from = prior.map_or(&c.install_dir, |p| &p.config.install_dir);
-            restore_game_elevating(&old, from, client_sha.as_deref(), report)?;
+            let server = restore_key(c, prior, wine_prefix);
+            let old_prefix = prior.and_then(|p| p.wine_prefix.as_deref());
+            restore_game_elevating(
+                &old,
+                from,
+                client_sha.as_deref(),
+                &server,
+                old_prefix,
+                report,
+            )?;
             *client_sha = None;
             Ok(())
         }
@@ -323,8 +332,15 @@ fn run_step(
                 .as_deref()
                 .expect("resolve() requires a game folder to patch");
             let staged = client_staging(&c.install_dir);
-            let new_sha =
-                patch_game_elevating(game, &staged, &c.install_dir, client_sha.as_deref(), report)?;
+            let new_sha = patch_game_elevating(
+                game,
+                &staged,
+                &c.install_dir,
+                client_sha.as_deref(),
+                &ServerKey::for_config(c),
+                wine_prefix,
+                report,
+            )?;
             *client_sha = Some(new_sha);
             write_state(c, client_sha, wine_prefix)?;
             Ok(paths::remove_file_quiet(&staged)?)
@@ -384,6 +400,89 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// What a patch or restore does to the HKLM values the offline client trusts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerKey {
+    Keep,
+    /// Hash the installed server and point the client at it and this data folder.
+    Write(PathBuf),
+    Drop,
+}
+
+impl ServerKey {
+    fn for_config(c: &Config) -> Self {
+        if c.patch_game && c.edition == Edition::Offline && c.registry {
+            Self::Write(c.user_dir.clone())
+        } else {
+            Self::Drop
+        }
+    }
+
+    /// The trailing arguments of `__patch` and `__restore`.
+    fn to_args(&self) -> Vec<String> {
+        match self {
+            Self::Keep => Vec::new(),
+            Self::Write(user_dir) => vec![format!("--server={}", user_dir.display())],
+            Self::Drop => vec!["--drop-server".into()],
+        }
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        match args {
+            [] => Ok(Self::Keep),
+            [arg] if arg == "--drop-server" => Ok(Self::Drop),
+            [arg] => match arg.strip_prefix("--server=") {
+                Some(user_dir) => Ok(Self::Write(user_dir.into())),
+                None => bail!("bad server argument {arg:?}"),
+            },
+            _ => bail!("bad server arguments {args:?}"),
+        }
+    }
+
+    fn needs_admin(&self) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::Write(_) => locations::server_needs_admin(true),
+            Self::Drop => locations::server_needs_admin(false),
+        }
+    }
+
+    /// Runs inside the elevated process on Windows, since HKLM needs admin.
+    pub fn apply(
+        &self,
+        install_dir: &Path,
+        wine_prefix: Option<&Path>,
+        report: Report,
+    ) -> Result<()> {
+        match self {
+            Self::Keep => {}
+            Self::Write(user_dir) => {
+                let server = Server::hash(install_dir, user_dir)?;
+                locations::write_server(&server, wine_prefix)?;
+                log(
+                    report,
+                    format!(
+                        "Trusted {} (sha256 {}) for the offline client",
+                        server.exe.display(),
+                        server.sha256
+                    ),
+                );
+            }
+            Self::Drop => locations::remove_server(wine_prefix)?,
+        }
+        Ok(())
+    }
+}
+
+/// A repair's restore keeps the values only when its patch step rewrites them in the same prefix.
+fn restore_key(c: &Config, prior: Option<&State>, wine_prefix: Option<&Path>) -> ServerKey {
+    let same_prefix = prior.and_then(|p| p.wine_prefix.as_deref()) == wine_prefix;
+    match ServerKey::for_config(c) {
+        ServerKey::Write(_) if same_prefix => ServerKey::Keep,
+        _ => ServerKey::Drop,
+    }
+}
+
 fn needs_elevation(dir: &Path) -> bool {
     cfg!(windows)
         && paths::check_writable(dir)
@@ -395,31 +494,34 @@ fn patch_game_elevating(
     client: &Path,
     install_dir: &Path,
     prior: Option<&str>,
+    server: &ServerKey,
+    wine_prefix: Option<&Path>,
     report: Report,
 ) -> Result<String> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
+    if !(needs_elevation(game)
+        || plugins.as_deref().is_some_and(needs_elevation)
+        || server.needs_admin())
+    {
         let note = |note: Note| report(note.into());
-        return Ok(astrolabe::patch_game(
-            game,
-            client,
-            install_dir,
-            prior,
-            &note,
-        )?);
+        let sha = astrolabe::patch_game(game, client, install_dir, prior, &note)?;
+        server.apply(install_dir, wine_prefix, report)?;
+        return Ok(sha);
     }
     log(
         report,
-        "The game folder needs administrator permission, asking Windows",
+        "Patching needs administrator permission, asking Windows",
     );
-    let args = [
+    let mut args = [
         "__patch",
         &game.display().to_string(),
         &client.display().to_string(),
         &install_dir.display().to_string(),
         prior.unwrap_or("-"),
     ]
-    .map(|s| s.to_string());
+    .map(|s| s.to_string())
+    .to_vec();
+    args.extend(server.to_args());
     let code = system::run_elevated(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     if code != 0 {
         bail!("the elevated patch step exited with code {code}");
@@ -431,27 +533,32 @@ fn restore_game_elevating(
     game: &Path,
     install_dir: &Path,
     client_sha: Option<&str>,
+    server: &ServerKey,
+    wine_prefix: Option<&Path>,
     report: Report,
 ) -> Result<()> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
+    if !(needs_elevation(game)
+        || plugins.as_deref().is_some_and(needs_elevation)
+        || server.needs_admin())
+    {
         let note = |note: Note| report(note.into());
-        return Ok(astrolabe::restore_game(
-            game,
-            install_dir,
-            client_sha,
-            &note,
-        )?);
+        astrolabe::restore_game(game, install_dir, client_sha, &note)?;
+        return server.apply(install_dir, wine_prefix, report);
     }
     log(
         report,
-        "The game folder needs administrator permission, asking Windows",
+        "Restoring needs administrator permission, asking Windows",
     );
-    let (g, i) = (
+    let mut args = [
+        "__restore".to_string(),
         game.display().to_string(),
         install_dir.display().to_string(),
-    );
-    let code = system::run_elevated(&["__restore", &g, &i, client_sha.unwrap_or("-")])?;
+        client_sha.unwrap_or("-").to_string(),
+    ]
+    .to_vec();
+    args.extend(server.to_args());
+    let code = system::run_elevated(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     if code != 0 {
         bail!("the elevated restore step exited with code {code}");
     }
@@ -469,7 +576,10 @@ pub fn uninstall(state: &State, purge_user_data: bool, report: Report) -> Result
         let sha = state.client_sha256.as_deref();
         steps.push((
             "Restoring the game",
-            Box::new(move || restore_game_elevating(game, &c.install_dir, sha, report)),
+            Box::new(move || {
+                let prefix = state.wine_prefix.as_deref();
+                restore_game_elevating(game, &c.install_dir, sha, &ServerKey::Drop, prefix, report)
+            }),
         ));
     }
     steps.push(("Removing shortcuts", Box::new(system::remove_shortcut)));
@@ -698,6 +808,67 @@ mod tests {
         .unwrap();
         assert!(patch.install_dir.is_absolute());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_offline_with_install_locations_writes_the_server_key() {
+        let offline = Config {
+            user_dir: "/data".into(),
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(
+            ServerKey::for_config(&offline),
+            ServerKey::Write("/data".into())
+        );
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline.clone()
+        };
+        let no_registry = Config {
+            registry: false,
+            ..offline.clone()
+        }
+        .normalized();
+        let no_patching = Config {
+            patch_game: false,
+            ..offline.clone()
+        }
+        .normalized();
+        for c in [patch, no_registry, no_patching] {
+            assert_eq!(ServerKey::for_config(&c), ServerKey::Drop, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn server_key_survives_the_elevated_command_line() {
+        for key in [
+            ServerKey::Keep,
+            ServerKey::Drop,
+            ServerKey::Write("C:/Users/a b/data".into()),
+        ] {
+            assert_eq!(ServerKey::from_args(&key.to_args()).unwrap(), key);
+        }
+        assert!(ServerKey::from_args(&["--sever=x".into()]).is_err());
+        assert!(ServerKey::from_args(&["--drop-server".into(), "x".into()]).is_err());
+    }
+
+    #[test]
+    fn restore_keeps_the_key_only_for_the_patch_step_to_rewrite() {
+        let offline = Config::default().normalized();
+        let prior = State {
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        let pfx = Some(Path::new("/pfx"));
+        assert_eq!(restore_key(&offline, Some(&prior), pfx), ServerKey::Keep);
+        let other = Some(Path::new("/other"));
+        assert_eq!(restore_key(&offline, Some(&prior), other), ServerKey::Drop);
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline
+        };
+        assert_eq!(restore_key(&patch, Some(&prior), pfx), ServerKey::Drop);
     }
 
     #[test]

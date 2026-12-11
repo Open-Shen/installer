@@ -175,7 +175,11 @@ impl Console {
 }
 
 fn print_note(note: Note) {
-    Console::default().report(note.into());
+    print_event(note.into());
+}
+
+fn print_event(event: Event) {
+    Console::default().report(event);
 }
 
 fn run(command: Command) -> Result<()> {
@@ -204,9 +208,10 @@ fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Patch(args) => {
-            let [game, client, install_dir, prior] = args.as_slice() else {
+            let [game, client, install_dir, prior, server @ ..] = args.as_slice() else {
                 bail!("bad __patch arguments")
             };
+            let server = install::ServerKey::from_args(server)?;
             let prior = (prior != "-").then_some(prior.as_str());
             astrolabe::patch_game(
                 game.as_ref(),
@@ -215,15 +220,16 @@ fn run(command: Command) -> Result<()> {
                 prior,
                 &print_note,
             )?;
-            Ok(())
+            server.apply(install_dir.as_ref(), None, &print_event)
         }
         Command::Restore(args) => {
-            let [game, install_dir, sha] = args.as_slice() else {
+            let [game, install_dir, sha, server @ ..] = args.as_slice() else {
                 bail!("bad __restore arguments")
             };
+            let server = install::ServerKey::from_args(server)?;
             let sha = (sha != "-").then_some(sha.as_str());
             astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
-            Ok(())
+            server.apply(install_dir.as_ref(), None, &print_event)
         }
     }
 }
