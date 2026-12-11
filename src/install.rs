@@ -548,19 +548,14 @@ fn patch_game_elevating(
         "Patching needs administrator permission, asking Windows",
     );
     let mut args = [
-        "__patch",
-        &game.display().to_string(),
-        &client.display().to_string(),
-        &install_dir.display().to_string(),
-        prior.unwrap_or("-"),
+        game.display().to_string(),
+        client.display().to_string(),
+        install_dir.display().to_string(),
+        prior.unwrap_or("-").to_string(),
     ]
-    .map(|s| s.to_string())
     .to_vec();
     args.extend(server.to_args());
-    let code = system::run_elevated(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    if code != 0 {
-        bail!("the elevated patch step exited with code {code}");
-    }
+    run_elevated("patch", &args)?;
     Ok(astrolabe::sha256_file(client)?)
 }
 
@@ -592,18 +587,31 @@ fn restore_game_elevating(
         "Restoring needs administrator permission, asking Windows",
     );
     let mut args = [
-        "__restore".to_string(),
         game.display().to_string(),
         install_dir.display().to_string(),
         client_sha.unwrap_or("-").to_string(),
     ]
     .to_vec();
     args.extend(server.to_args());
-    let code = system::run_elevated(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    if code != 0 {
-        bail!("the elevated restore step exited with code {code}");
+    run_elevated("restore", &args)
+}
+
+/// Runs `__<step>` elevated and reads its error back from the file `report_to` writes.
+fn run_elevated(step: &str, args: &[String]) -> Result<()> {
+    let error_file =
+        std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()));
+    paths::remove_file_quiet(&error_file)?;
+    let (command, error_path) = (format!("__{step}"), error_file.display().to_string());
+    let mut all = vec![command.as_str(), error_path.as_str()];
+    all.extend(args.iter().map(String::as_str));
+    let code = system::run_elevated(&all)?;
+    let error = std::fs::read_to_string(&error_file).ok();
+    let _ = paths::remove_file_quiet(&error_file);
+    match error {
+        _ if code == 0 => Ok(()),
+        Some(error) => bail!("the elevated {step} step failed: {error}"),
+        None => bail!("the elevated {step} step exited with code {code}"),
     }
-    Ok(())
 }
 
 type UninstallStep<'a> = (&'a str, Box<dyn Fn() -> Result<()> + 'a>);
