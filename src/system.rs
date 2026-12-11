@@ -13,6 +13,32 @@ pub fn make_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Quotes `arg` so `CommandLineToArgvW` reads it back unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn quote_arg(arg: &str) -> String {
+    let mut out = String::from('"');
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            // Backslashes only escape when a quote follows, so double them and escape it.
+            '"' => {
+                out.push_str(&"\\".repeat(slashes * 2 + 1));
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(slashes));
+                out.push(c);
+                slashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(slashes * 2));
+    out.push('"');
+    out
+}
+
 pub use imp::*;
 
 #[cfg(windows)]
@@ -94,7 +120,7 @@ mod imp {
         let exe = std::env::current_exe()?;
         let params = args
             .iter()
-            .map(|a| format!("\"{}\"", a.trim_end_matches('\\')))
+            .map(|a| super::quote_arg(a))
             .collect::<Vec<_>>()
             .join(" ");
         let (verb, file, params) = (
@@ -266,6 +292,22 @@ mod imp {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_args_keep_quotes_and_backslashes() {
+        let cases = [
+            ("", r#""""#),
+            ("a b", r#""a b""#),
+            (r"D:\", r#""D:\\""#),
+            (r"C:\a b\", r#""C:\a b\\""#),
+            (r#"x" --server=y"#, r#""x\" --server=y""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+            (r"a\\b", r#""a\\b""#),
+        ];
+        for (arg, quoted) in cases {
+            assert_eq!(quote_arg(arg), quoted, "{arg}");
+        }
+    }
 
     #[test]
     fn desktop_exec_escapes_field_codes() {

@@ -85,6 +85,7 @@ prefix on Linux. The CLI never starts it, and the sandbox only logs what it woul
 | Resources | `user_dir/resources.zip`, plus an empty `.open-shen-data` marker | same |
 | Client | `<game>/<GenshinImpact_Data or YuanShen_Data>/Plugins/Astrolabe.dll`; the original is copied to `<game>/AstrolabeOrig.dll`, where the client loads it, and to `install_dir/AstrolabeOrig.dll` | same, inside the Wine prefix |
 | Install locations | `HKCU\Software\Open Shen`: `InstallDir`, `UserDir`, `GameDir`, `Version` | `$XDG_CONFIG_HOME/open-shen/install.toml`, and the same keys in the game prefix's `user.reg` as `Z:\` paths |
+| Trusted server, offline edition only | `HKLM\Software\Open Shen` (64-bit view): `ServerPath`, `ServerSha256`, `UserDir` | the same values in the game prefix's `system.reg`, paths as `Z:\` paths |
 | Installed apps | `HKCU\…\Uninstall\Open Shen` | not offered |
 | Shortcut | Start Menu `YS Compass.lnk` | `$XDG_DATA_HOME/applications/ys-compass.desktop` |
 | Repair and uninstall state | `install_dir/installer-state.toml`, written after patching and at the end | same |
@@ -96,8 +97,23 @@ delete server data" (`purge_user_data`) deletes `user_dir` with everything in it
 holds `.open-shen-data` or is the default folder. A repair that stops patching
 the game, or points at a different game folder, first restores the game it patched before.
 
-The game folder needs administrator rights when it sits under Program Files; only the patch and
-restore steps ask for UAC, through a re-launch of the installer.
+The offline client starts the server itself, unelevated, as the desktop user. Before starting it,
+the client checks the server exe against the HKLM values. This is an integrity check, not a
+security boundary: only an administrator can change the values, but the files they point to stay
+writable by the user. Every install or repair with the offline edition writes the values before it
+patches the game, with `ServerSha256` the lowercase SHA-256 of the installed `open-shen.exe`. A
+repair that leaves the offline edition, and uninstall, delete them before they restore the game,
+then the key once it is empty. They are only deleted while `ServerPath` points into that install's
+`install_dir`, so a second install's values stay.
+
+The game folder needs administrator rights when it sits under Program Files, and the HKLM values do
+when they change; only the patch and restore steps ask for UAC, through a re-launch of the
+installer. The elevated step changes only the game folder and HKLM; when it fails, it leaves its
+error in a new temp file that the installer reads and reports.
+
+On Linux the installer edits `user.reg` and `system.reg` directly. A `wineserver` still running in
+that prefix keeps the registry in memory and writes it back when it exits, which drops the edit:
+close the game and its launcher before installing.
 
 Game detection checks, in order. Windows: HoYoPlay registry keys (global, CN, Bilibili), the
 legacy launcher's uninstall key and `config.ini`, Epic manifests, the game's own Unity log, then

@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-pub use imp::{read, remove, write};
+pub use imp::{read, remove, remove_server, server_needs_admin, write, write_server};
+
+use crate::error::{Error, fs_error};
 
 /// Where an install is, as written for YS Compass and the offline client.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -11,40 +13,158 @@ pub struct Locations {
     pub version: String,
 }
 
+/// HKLM values the offline client trusts to start the server, so only an admin can change them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    pub exe: PathBuf,
+    pub sha256: String,
+    pub user_dir: PathBuf,
+}
+
+impl Server {
+    /// Hashes the server exe in `install_dir` as it is now, so call it after the download.
+    pub fn hash(install_dir: &Path, user_dir: &Path) -> Result<Self, Error> {
+        let exe = crate::paths::server_exe(install_dir);
+        let sha256 = crate::astrolabe::sha256_file(&exe).map_err(fs_error("read", &exe))?;
+        Ok(Self {
+            exe,
+            sha256,
+            user_dir: user_dir.to_path_buf(),
+        })
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::path::{Path, PathBuf};
 
+    use std::io::ErrorKind::NotFound;
+
     use winreg::RegKey;
-    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY, KEY_READ,
+        KEY_SET_VALUE, KEY_WOW64_64KEY,
+    };
     use winreg::types::ToRegValue;
 
-    use super::Locations;
-    use crate::Error;
+    use super::{Locations, Server};
+    use crate::{Error, paths};
 
     const KEY: &str = "Software\\Open Shen";
+    const SERVER_VALUES: [&str; 3] = ["ServerPath", "ServerSha256", "UserDir"];
 
     fn hkcu() -> RegKey {
         RegKey::predef(HKEY_CURRENT_USER)
     }
 
-    fn set(key: &RegKey, name: &'static str, value: &impl ToRegValue) -> Result<(), Error> {
+    fn hklm() -> RegKey {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+    }
+
+    fn set(
+        key: &RegKey,
+        hive: &'static str,
+        name: &'static str,
+        value: &impl ToRegValue,
+    ) -> Result<(), Error> {
         key.set_value(name, value)
-            .map_err(|source| Error::SetValue { name, source })
+            .map_err(|source| Error::SetValue { hive, name, source })
     }
 
     pub fn write(loc: &Locations, _wine_prefix: Option<&Path>) -> Result<(), Error> {
-        let (key, _) = hkcu().create_subkey(KEY).map_err(Error::CreateKey)?;
-        set(&key, "InstallDir", &loc.install_dir.as_os_str())?;
-        set(&key, "UserDir", &loc.user_dir.as_os_str())?;
+        let (key, _) = hkcu()
+            .create_subkey(KEY)
+            .map_err(|source| Error::CreateKey {
+                hive: "HKCU",
+                source,
+            })?;
+        set(&key, "HKCU", "InstallDir", &loc.install_dir.as_os_str())?;
+        set(&key, "HKCU", "UserDir", &loc.user_dir.as_os_str())?;
         match &loc.game_dir {
-            Some(dir) => set(&key, "GameDir", &dir.as_os_str())?,
+            Some(dir) => set(&key, "HKCU", "GameDir", &dir.as_os_str())?,
             None => {
                 let _ = key.delete_value("GameDir");
             }
         }
-        set(&key, "Version", &loc.version)?;
+        set(&key, "HKCU", "Version", &loc.version)?;
         Ok(())
+    }
+
+    fn read_server() -> Option<Server> {
+        let key = hklm()
+            .open_subkey_with_flags(KEY, KEY_READ | KEY_WOW64_64KEY)
+            .ok()?;
+        let [path, sha, user] = SERVER_VALUES;
+        let get = |name: &str| key.get_value::<String, _>(name).ok();
+        Some(Server {
+            exe: get(path)?.into(),
+            sha256: get(sha).unwrap_or_default(),
+            user_dir: get(user).unwrap_or_default().into(),
+        })
+    }
+
+    fn points_into(install_dir: &Path) -> bool {
+        read_server().is_some_and(|s| s.exe == paths::server_exe(install_dir))
+    }
+
+    /// Needs admin unless the values already match. Always the 64-bit view, which the game reads.
+    pub fn write_server(server: &Server, _wine_prefix: Option<&Path>) -> Result<(), Error> {
+        if read_server().as_ref() == Some(server) {
+            return Ok(());
+        }
+        let (key, _) = hklm()
+            .create_subkey_with_flags(KEY, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+            .map_err(|source| Error::CreateKey {
+                hive: "HKLM",
+                source,
+            })?;
+        let [path, sha, user] = SERVER_VALUES;
+        set(&key, "HKLM", path, &server.exe.as_os_str())?;
+        set(&key, "HKLM", sha, &server.sha256)?;
+        set(&key, "HKLM", user, &server.user_dir.as_os_str())?;
+        Ok(())
+    }
+
+    /// Drops the values while they point into `install_dir`, then the key once it's empty.
+    pub fn remove_server(install_dir: &Path, _wine_prefix: Option<&Path>) -> Result<(), Error> {
+        if !points_into(install_dir) {
+            return Ok(());
+        }
+        let key = match hklm().open_subkey_with_flags(KEY, KEY_ALL_ACCESS | KEY_WOW64_64KEY) {
+            Err(e) if e.kind() == NotFound => return Ok(()),
+            r => r?,
+        };
+        for name in SERVER_VALUES {
+            match key.delete_value(name) {
+                Err(e) if e.kind() != NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        let info = key.query_info()?;
+        drop(key);
+        if info.values == 0 && info.sub_keys == 0 {
+            match hklm().delete_subkey_with_flags(KEY, KEY_WOW64_64KEY) {
+                Err(e) if e.kind() != NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Does writing `want` (None: dropping `install_dir`'s values) change HKLM and need UAC?
+    pub fn server_needs_admin(want: Option<&Server>, install_dir: &Path) -> bool {
+        let change = match want {
+            Some(server) => read_server().as_ref() != Some(server),
+            None => points_into(install_dir),
+        };
+        let writable = match hklm().open_subkey_with_flags(KEY, KEY_SET_VALUE | KEY_WOW64_64KEY) {
+            Ok(_) => true,
+            Err(e) if e.kind() == NotFound => hklm()
+                .open_subkey_with_flags("Software", KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY)
+                .is_ok(),
+            Err(_) => false,
+        };
+        change && !writable
     }
 
     pub fn read() -> Option<Locations> {
@@ -70,7 +190,7 @@ mod imp {
 mod imp {
     use std::path::{Path, PathBuf};
 
-    use super::Locations;
+    use super::{Locations, Server};
     use crate::error::{Error, fs_error};
     use crate::paths;
 
@@ -98,9 +218,43 @@ mod imp {
         paths::remove_file_quiet(&file)?;
         let _ = std::fs::remove_dir(file.parent().expect("has parent"));
         if let Some(prefix) = wine_prefix {
-            edit_user_reg(prefix, None)?;
+            edit_reg(&prefix.join("user.reg"), None)?;
         }
         Ok(())
+    }
+
+    /// Wine keeps HKLM in system.reg, where `Software` is the 64-bit view the game reads.
+    pub fn write_server(server: &Server, wine_prefix: Option<&Path>) -> Result<(), Error> {
+        let Some(prefix) = wine_prefix else {
+            return Ok(());
+        };
+        let values = [
+            ("ServerPath", wine_path(&server.exe)),
+            ("ServerSha256", server.sha256.clone()),
+            ("UserDir", wine_path(&server.user_dir)),
+        ];
+        edit_reg(&prefix.join("system.reg"), Some(&reg_section(&values)))
+    }
+
+    /// Drops the values only while they point at the server in `install_dir`.
+    pub fn remove_server(install_dir: &Path, wine_prefix: Option<&Path>) -> Result<(), Error> {
+        let Some(prefix) = wine_prefix else {
+            return Ok(());
+        };
+        let file = prefix.join("system.reg");
+        let exe = reg_escape(&wine_path(&paths::server_exe(install_dir)));
+        match std::fs::read_to_string(&file) {
+            Ok(text) if text.contains(&format!("\"ServerPath\"=\"{exe}\"\n")) => {
+                edit_reg(&file, None)
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fs_error("read", &file)(e)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Wine has no UAC, and the prefix belongs to the user anyway.
+    pub fn server_needs_admin(_want: Option<&Server>, _install_dir: &Path) -> bool {
+        false
     }
 
     /// `/home/a/b` -> `Z:\home\a\b`, the path the game sees under Wine.
@@ -132,30 +286,31 @@ mod imp {
         if let Some(game) = &loc.game_dir {
             values.push(("GameDir", wine_path(game)));
         }
+        edit_reg(&prefix.join("user.reg"), Some(&reg_section(&values)))
+    }
+
+    /// Our `Software\Open Shen` section of a Wine .reg file, holding `values`.
+    fn reg_section(values: &[(&str, String)]) -> String {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut section = format!("[Software\\\\Open Shen] {stamp}\n");
         for (name, value) in values {
-            section.push_str(&format!("\"{name}\"=\"{}\"\n", reg_escape(&value)));
+            section.push_str(&format!("\"{name}\"=\"{}\"\n", reg_escape(value)));
         }
-        edit_user_reg(prefix, Some(&section))
+        section
     }
 
-    /// Drops our section from user.reg and appends `section` if given.
+    /// Drops our section from a Wine .reg file and appends `section` if given.
     // ponytail: edits the file directly; a running wineserver rewrites it on exit and drops this.
-    pub(super) fn edit_user_reg(prefix: &Path, section: Option<&str>) -> Result<(), Error> {
-        let file = prefix.join("user.reg");
-        let text = match std::fs::read_to_string(&file) {
+    pub(super) fn edit_reg(file: &Path, section: Option<&str>) -> Result<(), Error> {
+        let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && section.is_none() => {
                 return Ok(());
             }
-            Err(e) => return Err(fs_error("read", &file)(e)),
+            Err(e) => return Err(fs_error("read", file)(e)),
         };
-        if !text.starts_with("WINE REGISTRY") {
-            return Err(Error::NotWineRegistry(file));
-        }
         let mut out = String::with_capacity(text.len());
         let mut skipping = false;
         for line in text.split_inclusive('\n') {
@@ -168,6 +323,12 @@ mod imp {
                 out.push_str(line);
             }
         }
+        if section.is_none() && out.len() == text.len() {
+            return Ok(());
+        }
+        if !text.starts_with("WINE REGISTRY") {
+            return Err(Error::NotWineRegistry(file.to_path_buf()));
+        }
         if let Some(section) = section {
             if !out.ends_with("\n\n") {
                 out.push('\n');
@@ -176,7 +337,7 @@ mod imp {
         }
         let tmp = file.with_extension("reg.open-shen");
         std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, &file).map_err(fs_error("write", &file))
+        std::fs::rename(&tmp, file).map_err(fs_error("write", file))
     }
 }
 
@@ -212,13 +373,84 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"donn\x00e9es"#), "{text}");
-        imp::edit_user_reg(&prefix, None).unwrap();
+        imp::edit_reg(&prefix.join("user.reg"), None).unwrap();
         assert!(
             !std::fs::read_to_string(prefix.join("user.reg"))
                 .unwrap()
                 .contains("Open Shen")
         );
         std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn system_reg_gets_the_server_values_and_user_reg_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("osi-sysreg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (prefix, install) = (root.join("pfx"), root.join("install"));
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        let user_reg =
+            "WINE REGISTRY Version 2\n\n[Software\\\\Open Shen] 1\n\"InstallDir\"=\"x\"\n";
+        std::fs::write(prefix.join("user.reg"), user_reg).unwrap();
+        std::fs::write(
+            prefix.join("system.reg"),
+            "WINE REGISTRY Version 2\n\n[Software\\\\Classes] 1\n\"A\"=\"b\"\n",
+        )
+        .unwrap();
+        std::fs::write(crate::paths::server_exe(&install), b"abc").unwrap();
+
+        let server = Server::hash(&install, &root.join("data")).unwrap();
+        assert_eq!(
+            server.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        write_server(&server, Some(&prefix)).unwrap();
+        write_server(&server, Some(&prefix)).unwrap();
+        let text = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        let reg_path = |p: &Path| imp::wine_path(p).replace('\\', "\\\\");
+        assert_eq!(text.matches("[Software\\\\Open Shen]").count(), 1, "{text}");
+        assert!(
+            text.contains("[Software\\\\Classes] 1\n\"A\"=\"b\""),
+            "{text}"
+        );
+        let exe = reg_path(&install.join("open-shen"));
+        assert!(
+            text.contains(&format!("\"ServerPath\"=\"{exe}\"")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("\"ServerSha256\"=\"{}\"", server.sha256)));
+        let data = reg_path(&root.join("data"));
+        assert!(text.contains(&format!("\"UserDir\"=\"{data}\"")), "{text}");
+        let user_reg_now = || std::fs::read_to_string(prefix.join("user.reg")).unwrap();
+        assert_eq!(user_reg_now(), user_reg);
+
+        remove_server(&root.join("other"), Some(&prefix)).unwrap();
+        let text = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(text.contains("ServerSha256"), "{text}");
+        remove_server(&install, Some(&prefix)).unwrap();
+        let text = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(
+            !text.contains("Open Shen") && text.contains("Classes"),
+            "{text}"
+        );
+        assert_eq!(user_reg_now(), user_reg);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropping_an_absent_section_leaves_the_file_alone() {
+        let root = std::env::temp_dir().join(format!("osi-noreg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("system.reg");
+        std::fs::write(&file, "not a registry file\n").unwrap();
+        imp::edit_reg(&file, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "not a registry file\n"
+        );
+        assert!(!root.join("system.reg.open-shen").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

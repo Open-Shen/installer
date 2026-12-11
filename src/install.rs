@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use open_shen_install::astrolabe::{self, Note};
 use open_shen_install::config::{Config, Edition};
-use open_shen_install::locations::{self, Locations};
+use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, State};
 use open_shen_install::{detect, paths};
@@ -269,7 +269,16 @@ fn run_step(
             let old = stale_game(prior, c).expect("planned only when a previous game is stale");
             // The backup sits in the folder that patched it, which a repair may have moved.
             let from = prior.map_or(&c.install_dir, |p| &p.config.install_dir);
-            restore_game_elevating(&old, from, client_sha.as_deref(), report)?;
+            let server = restore_key(c, prior, wine_prefix);
+            let old_prefix = prior.and_then(|p| p.wine_prefix.as_deref());
+            restore_game_elevating(
+                &old,
+                from,
+                client_sha.as_deref(),
+                &server,
+                old_prefix,
+                report,
+            )?;
             *client_sha = None;
             Ok(())
         }
@@ -323,10 +332,25 @@ fn run_step(
                 .as_deref()
                 .expect("resolve() requires a game folder to patch");
             let staged = client_staging(&c.install_dir);
-            let new_sha =
-                patch_game_elevating(game, &staged, &c.install_dir, client_sha.as_deref(), report)?;
+            if writes_server(c) {
+                // Only a moved Wine prefix gets here with a drop, and Wine never needs UAC.
+                let old_prefix = prior.and_then(|p| p.wine_prefix.as_deref());
+                restore_key(c, prior, wine_prefix).apply(&c.install_dir, old_prefix, report)?;
+            }
+            let (server, prefix) = patch_key(c, prior, wine_prefix);
+            let new_sha = patch_game_elevating(
+                game,
+                &staged,
+                &c.install_dir,
+                client_sha.as_deref(),
+                &server,
+                prefix,
+                report,
+            )?;
             *client_sha = Some(new_sha);
             write_state(c, client_sha, wine_prefix)?;
+            // Here rather than in the elevated step, which only touches the game and HKLM.
+            astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
         }
         Step::CopyInstaller => {
@@ -384,6 +408,110 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// What a patch or restore does to the HKLM values the offline client trusts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerKey {
+    Keep,
+    /// Hash the installed server and point the client at it and this data folder.
+    Write(PathBuf),
+    /// Drop the values while they point at the server in this install folder.
+    Drop(PathBuf),
+}
+
+/// Only the offline edition with install locations points the client at the server.
+fn writes_server(c: &Config) -> bool {
+    c.patch_game && c.edition == Edition::Offline && c.registry
+}
+
+impl ServerKey {
+    /// The trailing arguments of `__patch` and `__restore`.
+    fn to_args(&self) -> Vec<String> {
+        match self {
+            Self::Keep => Vec::new(),
+            Self::Write(user_dir) => vec![format!("--server={}", user_dir.display())],
+            Self::Drop(owner) => vec![format!("--drop-server={}", owner.display())],
+        }
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        match args {
+            [] => Ok(Self::Keep),
+            [arg] => {
+                if let Some(user_dir) = arg.strip_prefix("--server=") {
+                    Ok(Self::Write(user_dir.into()))
+                } else if let Some(owner) = arg.strip_prefix("--drop-server=") {
+                    Ok(Self::Drop(owner.into()))
+                } else {
+                    bail!("bad server argument {arg:?}")
+                }
+            }
+            _ => bail!("bad server arguments {args:?}"),
+        }
+    }
+
+    fn needs_admin(&self, install_dir: &Path) -> Result<bool> {
+        Ok(match self {
+            Self::Keep => false,
+            Self::Write(user_dir) => {
+                let server = Server::hash(install_dir, user_dir)?;
+                locations::server_needs_admin(Some(&server), install_dir)
+            }
+            Self::Drop(owner) => locations::server_needs_admin(None, owner),
+        })
+    }
+
+    /// Runs inside the elevated process on Windows, before the game is touched.
+    pub fn apply(
+        &self,
+        install_dir: &Path,
+        wine_prefix: Option<&Path>,
+        report: Report,
+    ) -> Result<()> {
+        match self {
+            Self::Keep => {}
+            Self::Write(user_dir) => {
+                let server = Server::hash(install_dir, user_dir)?;
+                locations::write_server(&server, wine_prefix)?;
+                log(
+                    report,
+                    format!(
+                        "Trusted {} (sha256 {}) for the offline client",
+                        server.exe.display(),
+                        server.sha256
+                    ),
+                );
+            }
+            Self::Drop(owner) => locations::remove_server(owner, wine_prefix)?,
+        }
+        Ok(())
+    }
+}
+
+/// Drops what the last install wrote, in its prefix, unless this one rewrites them in place.
+fn restore_key(c: &Config, prior: Option<&State>, wine_prefix: Option<&Path>) -> ServerKey {
+    match prior.filter(|p| writes_server(&p.config)) {
+        Some(p) if !(writes_server(c) && p.wine_prefix.as_deref() == wine_prefix) => {
+            ServerKey::Drop(p.config.install_dir.clone())
+        }
+        _ => ServerKey::Keep,
+    }
+}
+
+/// The patch step's key and the prefix it goes to; drops happen where the last install wrote.
+fn patch_key<'a>(
+    c: &Config,
+    prior: Option<&'a State>,
+    wine_prefix: Option<&'a Path>,
+) -> (ServerKey, Option<&'a Path>) {
+    if writes_server(c) {
+        return (ServerKey::Write(c.user_dir.clone()), wine_prefix);
+    }
+    match restore_key(c, prior, wine_prefix) {
+        ServerKey::Keep => (ServerKey::Keep, None),
+        drop => (drop, prior.and_then(|p| p.wine_prefix.as_deref())),
+    }
+}
+
 fn needs_elevation(dir: &Path) -> bool {
     cfg!(windows)
         && paths::check_writable(dir)
@@ -395,10 +523,17 @@ fn patch_game_elevating(
     client: &Path,
     install_dir: &Path,
     prior: Option<&str>,
+    server: &ServerKey,
+    wine_prefix: Option<&Path>,
     report: Report,
 ) -> Result<String> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
+    if !(needs_elevation(game)
+        || plugins.as_deref().is_some_and(needs_elevation)
+        || server.needs_admin(install_dir)?)
+    {
+        // Key first, so a failure here leaves the game unpatched and the state still true.
+        server.apply(install_dir, wine_prefix, report)?;
         let note = |note: Note| report(note.into());
         return Ok(astrolabe::patch_game(
             game,
@@ -410,20 +545,17 @@ fn patch_game_elevating(
     }
     log(
         report,
-        "The game folder needs administrator permission, asking Windows",
+        "Patching needs administrator permission, asking Windows",
     );
-    let args = [
-        "__patch",
-        &game.display().to_string(),
-        &client.display().to_string(),
-        &install_dir.display().to_string(),
-        prior.unwrap_or("-"),
+    let mut args = [
+        game.display().to_string(),
+        client.display().to_string(),
+        install_dir.display().to_string(),
+        prior.unwrap_or("-").to_string(),
     ]
-    .map(|s| s.to_string());
-    let code = system::run_elevated(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
-    if code != 0 {
-        bail!("the elevated patch step exited with code {code}");
-    }
+    .to_vec();
+    args.extend(server.to_args());
+    run_elevated("patch", &args)?;
     Ok(astrolabe::sha256_file(client)?)
 }
 
@@ -431,10 +563,17 @@ fn restore_game_elevating(
     game: &Path,
     install_dir: &Path,
     client_sha: Option<&str>,
+    server: &ServerKey,
+    wine_prefix: Option<&Path>,
     report: Report,
 ) -> Result<()> {
     let plugins = paths::astrolabe(game).and_then(|a| a.parent().map(Path::to_path_buf));
-    if !(needs_elevation(game) || plugins.as_deref().is_some_and(needs_elevation)) {
+    if !(needs_elevation(game)
+        || plugins.as_deref().is_some_and(needs_elevation)
+        || server.needs_admin(install_dir)?)
+    {
+        // Dropped first, so a failed restore doesn't leave the values behind.
+        server.apply(install_dir, wine_prefix, report)?;
         let note = |note: Note| report(note.into());
         return Ok(astrolabe::restore_game(
             game,
@@ -445,17 +584,34 @@ fn restore_game_elevating(
     }
     log(
         report,
-        "The game folder needs administrator permission, asking Windows",
+        "Restoring needs administrator permission, asking Windows",
     );
-    let (g, i) = (
+    let mut args = [
         game.display().to_string(),
         install_dir.display().to_string(),
-    );
-    let code = system::run_elevated(&["__restore", &g, &i, client_sha.unwrap_or("-")])?;
-    if code != 0 {
-        bail!("the elevated restore step exited with code {code}");
+        client_sha.unwrap_or("-").to_string(),
+    ]
+    .to_vec();
+    args.extend(server.to_args());
+    run_elevated("restore", &args)
+}
+
+/// Runs `__<step>` elevated and reads its error back from the file `report_to` writes.
+fn run_elevated(step: &str, args: &[String]) -> Result<()> {
+    let error_file =
+        std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()));
+    paths::remove_file_quiet(&error_file)?;
+    let (command, error_path) = (format!("__{step}"), error_file.display().to_string());
+    let mut all = vec![command.as_str(), error_path.as_str()];
+    all.extend(args.iter().map(String::as_str));
+    let code = system::run_elevated(&all)?;
+    let error = std::fs::read_to_string(&error_file).ok();
+    let _ = paths::remove_file_quiet(&error_file);
+    match error {
+        _ if code == 0 => Ok(()),
+        Some(error) => bail!("the elevated {step} step failed: {error}"),
+        None => bail!("the elevated {step} step exited with code {code}"),
     }
-    Ok(())
 }
 
 type UninstallStep<'a> = (&'a str, Box<dyn Fn() -> Result<()> + 'a>);
@@ -469,7 +625,15 @@ pub fn uninstall(state: &State, purge_user_data: bool, report: Report) -> Result
         let sha = state.client_sha256.as_deref();
         steps.push((
             "Restoring the game",
-            Box::new(move || restore_game_elevating(game, &c.install_dir, sha, report)),
+            Box::new(move || {
+                let prefix = state.wine_prefix.as_deref();
+                let server = if writes_server(c) {
+                    ServerKey::Drop(c.install_dir.clone())
+                } else {
+                    ServerKey::Keep
+                };
+                restore_game_elevating(game, &c.install_dir, sha, &server, prefix, report)
+            }),
         ));
     }
     steps.push(("Removing shortcuts", Box::new(system::remove_shortcut)));
@@ -698,6 +862,164 @@ mod tests {
         .unwrap();
         assert!(patch.install_dir.is_absolute());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A fake game with a server installed beside it and a Wine prefix holding `system_reg`.
+    #[cfg(not(windows))]
+    fn fake_setup(root: &Path, system_reg: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let _ = std::fs::remove_dir_all(root);
+        let game = fake_game(root);
+        let (install, prefix) = (root.join("install"), root.join("pfx"));
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(paths::server_exe(&install), b"abc").unwrap();
+        std::fs::write(prefix.join("system.reg"), system_reg).unwrap();
+        (game, install, prefix)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_server_key_leaves_the_game_unpatched() {
+        let root = std::env::temp_dir().join(format!("osi-key-first-{}", std::process::id()));
+        let (game, install, prefix) = fake_setup(&root, "not a registry file\n");
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(&astro, b"original").unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+        let server = ServerKey::Write(root.join("data"));
+        let patched = patch_game_elevating(
+            &game,
+            &client,
+            &install,
+            None,
+            &server,
+            Some(&prefix),
+            &quiet,
+        );
+        assert!(patched.is_err());
+        assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_restore_still_drops_the_server_values() {
+        let root = std::env::temp_dir().join(format!("osi-drop-first-{}", std::process::id()));
+        let (game, install, prefix) = fake_setup(&root, "WINE REGISTRY Version 2\n");
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(&astro, b"mod").unwrap();
+        // Two originals that differ stop the restore before it touches anything.
+        std::fs::write(astro.with_extension("dll.orig"), b"a").unwrap();
+        std::fs::write(game.join("AstrolabeOrig.dll"), b"b").unwrap();
+        let write = ServerKey::Write(root.join("data"));
+        write.apply(&install, Some(&prefix), &quiet).unwrap();
+        let drop = ServerKey::Drop(install.clone());
+        let restored = restore_game_elevating(&game, &install, None, &drop, Some(&prefix), &quiet);
+        assert!(restored.is_err());
+        let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(!system_reg.contains("Open Shen"), "{system_reg}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_offline_with_install_locations_writes_the_server_key() {
+        // Not normalized, so each term is tested on its own.
+        let offline = Config::default();
+        assert!(writes_server(&offline));
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline.clone()
+        };
+        let no_registry = Config {
+            registry: false,
+            ..offline.clone()
+        };
+        let no_patching = Config {
+            patch_game: false,
+            ..offline
+        };
+        let client_only = Config::for_preset(open_shen_install::config::Preset::ClientOnly);
+        for c in [patch, no_registry, no_patching, client_only] {
+            assert!(!writes_server(&c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn server_key_survives_the_elevated_command_line() {
+        for key in [
+            ServerKey::Keep,
+            ServerKey::Drop("C:/Open Shen".into()),
+            ServerKey::Write("C:/Users/a b/data".into()),
+        ] {
+            assert_eq!(ServerKey::from_args(&key.to_args()).unwrap(), key);
+        }
+        assert!(ServerKey::from_args(&["--sever=x".into()]).is_err());
+        assert!(ServerKey::from_args(&["--drop-server".into(), "x".into()]).is_err());
+    }
+
+    #[test]
+    fn restore_keeps_the_key_only_for_the_patch_step_to_rewrite() {
+        let offline = Config::default().normalized();
+        let prior = State {
+            config: Config {
+                install_dir: "/old".into(),
+                ..Config::default()
+            },
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        let pfx = Some(Path::new("/pfx"));
+        assert_eq!(restore_key(&offline, Some(&prior), pfx), ServerKey::Keep);
+        let other = Some(Path::new("/other"));
+        let drop = ServerKey::Drop("/old".into());
+        assert_eq!(restore_key(&offline, Some(&prior), other), drop);
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline
+        };
+        assert_eq!(restore_key(&patch, Some(&prior), pfx), drop);
+    }
+
+    #[test]
+    fn patch_step_drops_where_the_last_install_wrote() {
+        let wrote = State {
+            config: Config {
+                install_dir: "/old".into(),
+                ..Config::default()
+            },
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        let pfx = Some(Path::new("/pfx"));
+        let offline = Config {
+            user_dir: "/data".into(),
+            ..Config::default()
+        };
+        let write = (ServerKey::Write("/data".into()), pfx);
+        assert_eq!(patch_key(&offline, Some(&wrote), pfx), write);
+        assert_eq!(patch_key(&offline, None, pfx), write);
+        // No install locations means no prefix found this time.
+        let no_registry = Config {
+            registry: false,
+            ..offline.clone()
+        }
+        .normalized();
+        let drop = (ServerKey::Drop("/old".into()), pfx);
+        assert_eq!(patch_key(&no_registry, Some(&wrote), None), drop);
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline
+        };
+        assert_eq!(patch_key(&patch, Some(&wrote), pfx), drop);
+        assert_eq!(patch_key(&patch, None, pfx), (ServerKey::Keep, None));
+        let never_wrote = State {
+            config: patch.clone(),
+            ..wrote
+        };
+        assert_eq!(
+            patch_key(&patch, Some(&never_wrote), pfx),
+            (ServerKey::Keep, None)
+        );
     }
 
     #[test]

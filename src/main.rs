@@ -175,7 +175,30 @@ impl Console {
 }
 
 fn print_note(note: Note) {
-    Console::default().report(note.into());
+    print_event(note.into());
+}
+
+fn print_event(event: Event) {
+    Console::default().report(event);
+}
+
+/// The elevated step has no console, so its error goes to the file the installer named.
+fn report_to(args: &[String], step: impl FnOnce(&[String]) -> Result<()>) -> Result<()> {
+    use std::io::Write as _;
+
+    let [error_file, rest @ ..] = args else {
+        bail!("missing the error file")
+    };
+    let result = step(rest);
+    if let Err(e) = &result {
+        // create_new, so a file someone put there first is never written through.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(error_file);
+        let _ = file.and_then(|mut f| write!(f, "{e:#}"));
+    }
+    result
 }
 
 fn run(command: Command) -> Result<()> {
@@ -203,11 +226,13 @@ fn run(command: Command) -> Result<()> {
             println!("Open Shen is uninstalled.");
             Ok(())
         }
-        Command::Patch(args) => {
-            let [game, client, install_dir, prior] = args.as_slice() else {
+        Command::Patch(args) => report_to(&args, |args| {
+            let [game, client, install_dir, prior, server @ ..] = args else {
                 bail!("bad __patch arguments")
             };
+            let server = install::ServerKey::from_args(server)?;
             let prior = (prior != "-").then_some(prior.as_str());
+            server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::patch_game(
                 game.as_ref(),
                 client.as_ref(),
@@ -216,15 +241,17 @@ fn run(command: Command) -> Result<()> {
                 &print_note,
             )?;
             Ok(())
-        }
-        Command::Restore(args) => {
-            let [game, install_dir, sha] = args.as_slice() else {
+        }),
+        Command::Restore(args) => report_to(&args, |args| {
+            let [game, install_dir, sha, server @ ..] = args else {
                 bail!("bad __restore arguments")
             };
+            let server = install::ServerKey::from_args(server)?;
             let sha = (sha != "-").then_some(sha.as_str());
+            server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
             Ok(())
-        }
+        }),
     }
 }
 
@@ -287,6 +314,30 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(paths::state_file(&dir), "").unwrap();
         assert!(uninstall_state(&config, true).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn elevated_errors_reach_the_named_file() {
+        let dir = std::env::temp_dir().join(format!("osi-elevated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("error.txt");
+        let args = [file.display().to_string(), "x".into()];
+        report_to(&args, |rest| {
+            assert_eq!(rest, ["x"]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!file.exists());
+        let failed = report_to(&args, |_| {
+            Err(anyhow::anyhow!("no access")).context("patch")
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "patch: no access");
+        // Never written through something already there.
+        let _ = report_to(&args, |_| bail!("again"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "patch: no access");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

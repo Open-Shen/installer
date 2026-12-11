@@ -65,11 +65,16 @@ pub enum Error {
     #[error("{} is not a Wine registry file", .0.display())]
     NotWineRegistry(PathBuf),
     #[cfg(windows)]
-    #[error("create HKCU\\Software\\Open Shen")]
-    CreateKey(#[source] io::Error),
+    #[error("create {hive}\\Software\\Open Shen")]
+    CreateKey {
+        hive: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[cfg(windows)]
-    #[error("write {name} under HKCU\\Software\\Open Shen")]
+    #[error("write {name} under {hive}\\Software\\Open Shen")]
     SetValue {
+        hive: &'static str,
         name: &'static str,
         #[source]
         source: io::Error,

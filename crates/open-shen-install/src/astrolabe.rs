@@ -86,12 +86,7 @@ fn refuse_outside_game(game: &Path, astro: &Path) -> Result<(), Error> {
 }
 
 /// Moves the original an older install left in Plugins to where the client looks for it.
-fn migrate(
-    astro: &Path,
-    orig: &Path,
-    install_dir: &Path,
-    report: &dyn Fn(Note),
-) -> Result<(), Error> {
+fn migrate(astro: &Path, orig: &Path, report: &dyn Fn(Note)) -> Result<(), Error> {
     let legacy = astro.with_file_name(LEGACY_ORIGINAL);
     if legacy.is_file() {
         if !orig.is_file() {
@@ -106,16 +101,18 @@ fn migrate(
             return Err(Error::TwoOriginals(legacy, orig.to_path_buf()));
         }
     }
-
-    let legacy_backup = install_dir.join(LEGACY_ORIGINAL);
-    let backup = install_dir.join(ORIGINAL);
-    if legacy_backup.is_file() && !backup.is_file() {
-        std::fs::rename(&legacy_backup, &backup).map_err(fs_error("move", &legacy_backup))?;
-    }
     Ok(())
 }
 
-/// Backs up the game's Astrolabe.dll once, then drops the client in its place.
+/// The backup in `install_dir`, under either name an install has used.
+fn backup(install_dir: &Path) -> Option<PathBuf> {
+    [ORIGINAL, LEGACY_ORIGINAL]
+        .map(|name| install_dir.join(name))
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Keeps the game's Astrolabe.dll beside the exe, then drops the client in its place.
 pub fn patch_game(
     game: &Path,
     client: &Path,
@@ -147,13 +144,13 @@ pub fn patch_game(
         }
     }
 
-    migrate(&astro, &orig, install_dir, report)?;
-    let backup = install_dir.join(ORIGINAL);
+    migrate(&astro, &orig, report)?;
+    let backup = backup(install_dir);
     if current.is_none() {
         if !orig.is_file() {
             warn(report, "The game has no Astrolabe.dll to back up");
         }
-    } else if ours && !orig.is_file() && backup.is_file() {
+    } else if let Some(backup) = backup.filter(|_| ours && !orig.is_file()) {
         copy_atomic(&backup, &orig)?;
         log(
             report,
@@ -172,16 +169,26 @@ pub fn patch_game(
             format!("Copied the game's Astrolabe.dll to {}", orig.display()),
         );
     }
-    // The first original we saw stays the backup, so a wrong guess later can't replace it.
-    if orig.is_file() && !backup.is_file() {
-        copy_atomic(&orig, &backup)?;
-    }
     copy_atomic(client, &astro)?;
     log(
         report,
         format!("Installed the client as {}", astro.display()),
     );
     Ok(new_sha)
+}
+
+/// Copies the game's original into `install_dir` the first time, after a patch.
+pub fn back_up(game: &Path, install_dir: &Path) -> Result<(), Error> {
+    let (orig, backup) = (game.join(ORIGINAL), install_dir.join(ORIGINAL));
+    let legacy = install_dir.join(LEGACY_ORIGINAL);
+    if legacy.is_file() && !backup.is_file() {
+        std::fs::rename(&legacy, &backup).map_err(fs_error("move", &legacy))?;
+    }
+    // The first original we saw stays the backup, so a wrong guess later can't replace it.
+    if orig.is_file() && !backup.is_file() {
+        copy_atomic(&orig, &backup)?;
+    }
+    Ok(())
 }
 
 /// Puts the game's own Astrolabe.dll back, unless a game update already replaced ours.
@@ -200,7 +207,7 @@ pub fn restore_game(
     };
     refuse_outside_game(game, &astro)?;
     let orig = game.join(ORIGINAL);
-    migrate(&astro, &orig, install_dir, report)?;
+    migrate(&astro, &orig, report)?;
     if let Some(sha) = client_sha
         && astro.is_file()
         && let current = sha256_file(&astro)?
@@ -216,10 +223,9 @@ pub fn restore_game(
         );
         return Ok(());
     }
-    let backup = install_dir.join(ORIGINAL);
     if orig.is_file() {
         move_file(&orig, &astro)?;
-    } else if backup.is_file() {
+    } else if let Some(backup) = backup(install_dir) {
         copy_atomic(&backup, &astro)?;
     } else {
         warn(
@@ -298,6 +304,7 @@ mod tests {
         let orig = game.join("AstrolabeOrig.dll");
 
         let sha1 = patch_game(&game, &client, &install, None, &quiet).unwrap();
+        back_up(&game, &install).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"mod v1");
         assert_eq!(std::fs::read(&orig).unwrap(), b"original");
         assert_eq!(
@@ -354,8 +361,10 @@ mod tests {
         let astro = paths::astrolabe(&game).unwrap();
 
         let sha = patch_game(&game, &client, &install, None, &quiet).unwrap();
+        back_up(&game, &install).unwrap();
         std::fs::write(&astro, b"original v2").unwrap();
         patch_game(&game, &client, &install, Some(&sha), &quiet).unwrap();
+        back_up(&game, &install).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"mod v1");
         assert_eq!(
             std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
@@ -534,6 +543,7 @@ mod tests {
         std::fs::write(&client, b"mod v2").unwrap();
 
         patch_game(&game, &client, &install, Some(&sha), &quiet).unwrap();
+        back_up(&game, &install).unwrap();
         assert_eq!(std::fs::read(&astro).unwrap(), b"mod v2");
         assert_eq!(
             std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
@@ -545,6 +555,23 @@ mod tests {
         );
         assert!(!astro.with_extension("dll.orig").exists());
         assert!(!install.join("Astrolabe.dll.orig").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_back_up_writes_the_install_folder() {
+        let root = std::env::temp_dir().join(format!("osi-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, install, sha) = old_layout(&root);
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod v2").unwrap();
+
+        patch_game(&game, &client, &install, Some(&sha), &quiet).unwrap();
+        assert!(install.join(LEGACY_ORIGINAL).exists());
+        assert!(!install.join(ORIGINAL).exists());
+        back_up(&game, &install).unwrap();
+        assert_eq!(std::fs::read(install.join(ORIGINAL)).unwrap(), b"original");
+        assert!(!install.join(LEGACY_ORIGINAL).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
