@@ -505,7 +505,7 @@ impl ServerKey {
         })
     }
 
-    /// Runs inside the elevated process on Windows, before the game is touched.
+    /// Runs before the game is touched, elevated on Windows when HKLM needs it.
     pub fn apply(
         &self,
         install_dir: &Path,

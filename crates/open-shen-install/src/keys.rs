@@ -6,7 +6,7 @@ use aws_lc_rs::rsa::{KeyPair, KeySize};
 
 use crate::error::{Error, fs_error};
 
-/// Open Shen's committed `resources/keys/client` set, the public halves the game encrypts to.
+/// Open Shen's committed `resources/keys/client` set, the public halves the server encrypts to.
 const CLIENT_KEYS: [(u32, &[u8]); 4] = [
     (2, include_bytes!("../keys/client/2.der")),
     (3, include_bytes!("../keys/client/3.der")),
