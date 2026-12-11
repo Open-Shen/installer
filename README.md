@@ -83,6 +83,7 @@ prefix on Linux. The CLI never starts it, and the sandbox only logs what it woul
 | --- | --- | --- |
 | Server, YS Compass, uninstaller | `install_dir/open-shen.exe`, `ys-compass.exe`, `open-shen-installer.exe` | same names without `.exe` |
 | Resources | `user_dir/resources.zip`, plus an empty `.open-shen-data` marker | same |
+| Server keys | `user_dir/server/resources/keys/`: `server.der` and `password.der`, fresh RSA-2048 keys made on the first install, and the bundled `client/2.der` to `5.der`; a key already there is never replaced, but a `.der` left empty or cut off is written again; a client key counts by the number in its name, so `03.der` is key 3, and a file in `client/` the server would refuse gets a warning, not deleted | same, readable by their owner only |
 | Client | `<game>/<GenshinImpact_Data or YuanShen_Data>/Plugins/Astrolabe.dll`; the original is copied to `<game>/AstrolabeOrig.dll`, where the client loads it, and to `install_dir/AstrolabeOrig.dll` | same, inside the Wine prefix |
 | Install locations | `HKCU\Software\Open Shen`: `InstallDir`, `UserDir`, `GameDir`, `Version` | `$XDG_CONFIG_HOME/open-shen/install.toml`, and the same keys in the game prefix's `user.reg` as `Z:\` paths |
 | Trusted server, offline edition only | `HKLM\Software\Open Shen` (64-bit view): `ServerPath`, `ServerSha256`, `UserDir` | the same values in the game prefix's `system.reg`, paths as `Z:\` paths |
@@ -94,7 +95,8 @@ prefix on Linux. The CLI never starts it, and the sandbox only logs what it woul
 Uninstall deletes only the files above from `install_dir`, then the folder if nothing else is
 left in it. On Windows a file that is still running is left in place and named in the log. "Also
 delete server data" (`purge_user_data`) deletes `user_dir` with everything in it, but only when it
-holds `.open-shen-data` or is the default folder. A repair that stops patching
+holds `.open-shen-data` or is the default folder. Without it the server keys stay with the rest of
+`user_dir`. A repair that stops patching
 the game, or points at a different game folder, first restores the game it patched before.
 
 The offline client starts the server itself, unelevated, as the desktop user. Before starting it,
@@ -104,11 +106,15 @@ writable by the user. Every install or repair with the offline edition writes th
 patches the game, with `ServerSha256` the lowercase SHA-256 of the installed `open-shen.exe`. A
 repair that leaves the offline edition, and uninstall, delete them before they restore the game,
 then the key once it is empty. They are only deleted while `ServerPath` points into that install's
-`install_dir`, so a second install's values stay.
+`install_dir`, so a second install's values stay. An install that replaces the server but writes
+no values, such as the patch edition or the `server-only` preset, first deletes the values its
+previous install wrote, as above. Values that still point at its `open-shen.exe` after that,
+written by an install it has no state for, get only `ServerSha256` rewritten; if that UAC prompt
+is refused, the install warns and carries on.
 
 The game folder needs administrator rights when it sits under Program Files, and the HKLM values do
-when they change; only the patch and restore steps ask for UAC, through a re-launch of the
-installer. The elevated step changes only the game folder and HKLM; when it fails, it leaves its
+when they change; only the patch, restore and server hash steps ask for UAC, through a re-launch
+of the installer. The elevated step changes only the game folder and HKLM; when it fails, it leaves its
 error in a new temp file that the installer reads and reports.
 
 On Linux the installer edits `user.reg` and `system.reg` directly. A `wineserver` still running in

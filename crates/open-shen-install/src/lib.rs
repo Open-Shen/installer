@@ -4,6 +4,7 @@ pub mod astrolabe;
 pub mod config;
 pub mod detect;
 mod error;
+pub mod keys;
 pub mod locations;
 pub mod net;
 pub mod paths;

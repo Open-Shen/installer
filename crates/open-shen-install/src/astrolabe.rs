@@ -44,6 +44,10 @@ fn copy_atomic(src: &Path, dst: &Path) -> Result<(), Error> {
         std::fs::copy(src, &tmp).map_err(fs_error("copy to", &tmp))?;
         // Copying keeps Windows' read-only flag, which would then block the next repair.
         #[cfg(windows)]
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows only, no Unix mode bits"
+        )]
         {
             let mut perms = std::fs::metadata(&tmp)?.permissions();
             perms.set_readonly(false);

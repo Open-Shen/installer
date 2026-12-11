@@ -7,7 +7,7 @@ use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, State};
-use open_shen_install::{detect, paths};
+use open_shen_install::{detect, keys, paths};
 
 use crate::system;
 
@@ -74,7 +74,9 @@ enum Step {
     Prepare,
     RestorePrevious,
     Download(Stream),
+    ServerKeys,
     Patch,
+    TrustServer,
     CopyInstaller,
     Shortcut,
     Registry,
@@ -88,7 +90,9 @@ impl Step {
             Step::Prepare => "Preparing folders".into(),
             Step::RestorePrevious => "Restoring the previously patched game".into(),
             Step::Download(s) => format!("Downloading {}", s.label()),
+            Step::ServerKeys => "Creating server keys".into(),
             Step::Patch => "Patching the game".into(),
+            Step::TrustServer => "Updating the trusted server".into(),
             Step::CopyInstaller => "Copying the uninstaller".into(),
             Step::Shortcut => "Adding the YS Compass shortcut".into(),
             Step::Registry => "Saving install locations".into(),
@@ -101,16 +105,24 @@ impl Step {
 fn plan(c: &Config) -> Vec<Step> {
     let mut steps = vec![Step::Prepare];
     if c.install_server {
-        steps.extend([
-            Step::Download(Stream::Bin),
-            Step::Download(Stream::Resources),
-        ]);
+        steps.extend([Step::ServerKeys, Step::Download(Stream::Resources)]);
     }
     if c.install_launcher {
         steps.push(Step::Download(Stream::Compass));
     }
     if c.patch_game {
-        steps.extend([Step::Download(Stream::Client(c.edition)), Step::Patch]);
+        steps.push(Step::Download(Stream::Client(c.edition)));
+    }
+    // Last, so no other step can fail between a new exe and the one that trusts its hash.
+    if c.install_server {
+        steps.push(Step::Download(Stream::Bin));
+    }
+    if c.patch_game {
+        steps.push(Step::Patch);
+    }
+    // After the patch step, so a drop there never costs a second UAC prompt here.
+    if c.install_server && !writes_server(c) {
+        steps.push(Step::TrustServer);
     }
     let optional = [
         (c.copy_installer, Step::CopyInstaller),
@@ -326,6 +338,23 @@ fn run_step(
             }
             Ok(())
         }
+        Step::ServerKeys => {
+            let dir = keys::dir(&c.user_dir);
+            for key in keys::place(&dir)? {
+                log(report, format!("Wrote {}", key.display()));
+            }
+            for file in keys::rejected(&dir) {
+                warn(
+                    report,
+                    format!(
+                        "The server won't start until {} is moved out: client keys need \
+                         a number of their own as their name, then .der or .pem",
+                        file.display()
+                    ),
+                );
+            }
+            Ok(())
+        }
         Step::Patch => {
             let game = c
                 .game_dir
@@ -353,6 +382,17 @@ fn run_step(
             astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
         }
+        Step::TrustServer => {
+            let prefix = kept_prefix(prior, wine_prefix);
+            // A refused UAC prompt mustn't cost the uninstaller and state the steps after this.
+            if let Err(e) = trust_server_elevating(&c.install_dir, prefix, report) {
+                warn(
+                    report,
+                    format!("Couldn't update the trusted server hash: {e:#}"),
+                );
+            }
+            Ok(())
+        }
         Step::CopyInstaller => {
             let me = std::env::current_exe()?;
             let dest = paths::installer_exe(&c.install_dir);
@@ -377,8 +417,13 @@ fn run_step(
         Step::Programs => {
             system::add_to_programs(&paths::installer_exe(&c.install_dir), &c.install_dir)
         }
-        Step::Finish => write_state(c, client_sha, wine_prefix),
+        Step::Finish => write_state(c, client_sha, kept_prefix(prior, wine_prefix)),
     }
+}
+
+/// A run with no game to find a prefix from keeps the one the last install used.
+fn kept_prefix<'a>(prior: Option<&'a State>, wine_prefix: Option<&'a Path>) -> Option<&'a Path> {
+    wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()))
 }
 
 fn write_state(c: &Config, client_sha: &Option<String>, wine_prefix: Option<&Path>) -> Result<()> {
@@ -460,7 +505,7 @@ impl ServerKey {
         })
     }
 
-    /// Runs inside the elevated process on Windows, before the game is touched.
+    /// Runs before the game is touched, elevated on Windows when HKLM needs it.
     pub fn apply(
         &self,
         install_dir: &Path,
@@ -510,6 +555,52 @@ fn patch_key<'a>(
         ServerKey::Keep => (ServerKey::Keep, None),
         drop => (drop, prior.and_then(|p| p.wine_prefix.as_deref())),
     }
+}
+
+/// What `__server` gets after its error file.
+pub fn server_args(install_dir: &Path) -> Vec<String> {
+    vec![install_dir.display().to_string()]
+}
+
+pub fn server_dir_arg(args: &[String]) -> Result<&Path> {
+    let [install_dir] = args else {
+        bail!("bad __server arguments")
+    };
+    Ok(Path::new(install_dir))
+}
+
+fn trust_server_elevating(
+    install_dir: &Path,
+    wine_prefix: Option<&Path>,
+    report: Report,
+) -> Result<()> {
+    let Some(server) = locations::rehashed(install_dir, wine_prefix)? else {
+        return Ok(());
+    };
+    if !locations::server_needs_admin(Some(&server), install_dir) {
+        return trust_server(install_dir, wine_prefix, report);
+    }
+    log(
+        report,
+        "Updating the trusted server needs administrator permission, asking Windows",
+    );
+    run_elevated("server", &server_args(install_dir))
+}
+
+/// The elevated `__server`: hashes the exe itself and changes only values already naming it.
+pub fn trust_server(install_dir: &Path, wine_prefix: Option<&Path>, report: Report) -> Result<()> {
+    if let Some(server) = locations::rehashed(install_dir, wine_prefix)? {
+        locations::write_server(&server, wine_prefix)?;
+        log(
+            report,
+            format!(
+                "Trusted {} (sha256 {}) for the offline client",
+                server.exe.display(),
+                server.sha256
+            ),
+        );
+    }
+    Ok(())
 }
 
 fn needs_elevation(dir: &Path) -> bool {
@@ -596,10 +687,23 @@ fn restore_game_elevating(
     run_elevated("restore", &args)
 }
 
+pub fn elevated_error_file() -> PathBuf {
+    std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()))
+}
+
+/// The elevated step writes its error only to a file `elevated_error_file` could have named.
+pub fn is_elevated_error_file(path: &Path) -> bool {
+    let pid = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("open-shen-elevated-")?.strip_suffix(".txt"));
+    path.parent() == Some(std::env::temp_dir().as_path())
+        && pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
+}
+
 /// Runs `__<step>` elevated and reads its error back from the file `report_to` writes.
 fn run_elevated(step: &str, args: &[String]) -> Result<()> {
-    let error_file =
-        std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()));
+    let error_file = elevated_error_file();
     paths::remove_file_quiet(&error_file)?;
     let (command, error_path) = (format!("__{step}"), error_file.display().to_string());
     let mut all = vec![command.as_str(), error_path.as_str()];
@@ -1023,6 +1127,115 @@ mod tests {
     }
 
     #[test]
+    fn only_a_server_install_that_writes_no_values_checks_them() {
+        use open_shen_install::config::Preset;
+        let checks = |c: &Config| plan(c).iter().any(|s| matches!(s, Step::TrustServer));
+        let patch = Config {
+            edition: Edition::Patch,
+            ..Config::default()
+        };
+        assert!(checks(&Config::for_preset(Preset::ServerOnly)) && checks(&patch));
+        assert!(!checks(&Config::default()) && !checks(&Config::for_preset(Preset::ClientOnly)));
+        let steps = plan(&patch);
+        let at = |want: fn(&Step) -> bool| steps.iter().position(want).unwrap();
+        assert!(at(|s| matches!(s, Step::Patch)) < at(|s| matches!(s, Step::TrustServer)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn values_from_an_install_with_no_state_get_the_new_hash() {
+        let root = std::env::temp_dir().join(format!("osi-rehash-{}", std::process::id()));
+        let (_, install, prefix) = fake_setup(&root, "WINE REGISTRY Version 2\n");
+        let stale = Server {
+            sha256: "old".into(),
+            ..Server::hash(&install, &root.join("kept")).unwrap()
+        };
+        locations::write_server(&stale, Some(&prefix)).unwrap();
+        let c = Config {
+            preset: open_shen_install::config::Preset::ServerOnly,
+            install_dir: install.clone(),
+            user_dir: root.join("data"),
+            ..Config::default()
+        }
+        .normalized();
+        run_step(
+            Step::TrustServer,
+            &c,
+            None,
+            Some(&prefix),
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
+        let live = locations::read_server(Some(&prefix)).unwrap();
+        assert_eq!(live.sha256, Server::hash(&install, &root).unwrap().sha256);
+        assert_eq!(live.user_dir, root.join("kept"));
+        let other = Config {
+            install_dir: root.join("other"),
+            ..c
+        };
+        std::fs::create_dir_all(&other.install_dir).unwrap();
+        std::fs::write(paths::server_exe(&other.install_dir), b"x").unwrap();
+        run_step(
+            Step::TrustServer,
+            &other,
+            None,
+            Some(&prefix),
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
+        assert_eq!(locations::read_server(Some(&prefix)), Some(live));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_server_exe_lands_right_before_the_step_that_trusts_it() {
+        use open_shen_install::config::Preset;
+        let has_keys = |c: &Config| plan(c).iter().any(|s| matches!(s, Step::ServerKeys));
+        assert!(!has_keys(&Config::for_preset(Preset::ClientOnly)));
+        let patch = Config {
+            edition: Edition::Patch,
+            ..Config::default()
+        };
+        for c in [
+            Config::default(),
+            patch,
+            Config::for_preset(Preset::ServerOnly),
+        ] {
+            let steps = plan(&c);
+            let at = |want: fn(&Step) -> bool| steps.iter().position(want).unwrap();
+            let bin = at(|s| matches!(s, Step::Download(Stream::Bin)));
+            assert!(at(|s| matches!(s, Step::ServerKeys)) < bin, "{steps:?}");
+            assert!(
+                matches!(steps[bin + 1], Step::Patch | Step::TrustServer),
+                "{steps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_without_a_prefix_saves_the_last_one() {
+        let root = std::env::temp_dir().join(format!("osi-keep-pfx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let c = Config {
+            preset: open_shen_install::config::Preset::ServerOnly,
+            install_dir: root.clone(),
+            ..Config::default()
+        }
+        .normalized();
+        std::fs::create_dir_all(&root).unwrap();
+        let prior = State {
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        run_step(Step::Finish, &c, Some(&prior), None, &mut None, &quiet).unwrap();
+        let saved = state::read(&root).unwrap();
+        assert_eq!(saved.wine_prefix.as_deref(), Some(Path::new("/pfx")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn plan_follows_options() {
         let c = Config::for_preset(open_shen_install::config::Preset::LauncherOnly);
         let labels: Vec<String> = plan(&c).iter().map(|s| s.label()).collect();
@@ -1032,5 +1245,8 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Patching") || l.contains("server"))
         );
+        let server = Config::for_preset(open_shen_install::config::Preset::ServerOnly);
+        let labels: Vec<String> = plan(&server).iter().map(|s| s.label()).collect();
+        assert!(labels.contains(&"Creating server keys".to_string()));
     }
 }
