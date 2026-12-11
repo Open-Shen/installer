@@ -25,13 +25,15 @@ pub fn place(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     std::fs::create_dir_all(&client).map_err(fs_error("create", &client))?;
     let mut written = Vec::new();
     for name in ["server", "password"] {
-        if !exists(dir, name) {
-            written.push(write(dir, &format!("{name}.der"), &generate()?)?);
+        let path = dir.join(format!("{name}.der"));
+        if !exists(dir, name) && write(dir, &path, &generate()?)? {
+            written.push(path);
         }
     }
     for (id, der) in CLIENT_KEYS {
-        if !exists(&client, id) {
-            written.push(write(dir, &format!("client/{id}.der"), der)?);
+        let path = client.join(format!("{id}.der"));
+        if !exists(&client, id) && write(dir, &path, der)? {
+            written.push(path);
         }
     }
     Ok(written)
@@ -50,13 +52,28 @@ fn generate() -> Result<Vec<u8>, Error> {
     Ok(der.as_ref().to_vec())
 }
 
-/// Staged in `dir` itself: the server refuses any stray file in `client/`.
-fn write(dir: &Path, name: &str, der: &[u8]) -> Result<PathBuf, Error> {
-    let tmp = dir.join(".open-shen-key.part");
-    let path = dir.join(name);
-    write_new(&tmp, der).map_err(fs_error("write", &tmp))?;
-    std::fs::rename(&tmp, &path).map_err(fs_error("write", &path))?;
-    Ok(path)
+/// False when another installer placed `path` first.
+fn write(dir: &Path, path: &Path, der: &[u8]) -> Result<bool, Error> {
+    // In `dir`, since the server refuses any stray file in `client/`.
+    let tmp = dir.join(format!(".open-shen-key-{}.part", std::process::id()));
+    crate::paths::remove_file_quiet(&tmp)?;
+    if let Err(e) = write_new(&tmp, der) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(fs_error("write", &tmp)(e));
+    }
+    // A hard link, unlike a rename, fails rather than replace a key placed meanwhile.
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    let placed = match linked {
+        // FAT has no hard links; create_new still never replaces, it just isn't atomic.
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => write_new(path, der),
+        r => r,
+    };
+    match placed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(fs_error("write", path)(e)),
+    }
 }
 
 fn write_new(path: &Path, der: &[u8]) -> std::io::Result<()> {
@@ -143,6 +160,7 @@ mod tests {
         std::fs::write(dir.join("server.der"), b"mine").unwrap();
         std::fs::write(dir.join("password.pem"), b"mine").unwrap();
         std::fs::write(dir.join("client/3.pem"), b"mine").unwrap();
+        assert!(!write(&dir, &dir.join("server.der"), b"ours").unwrap());
         let written = place(&dir).unwrap();
         let names: Vec<_> = written
             .iter()
