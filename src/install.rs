@@ -105,17 +105,20 @@ impl Step {
 fn plan(c: &Config) -> Vec<Step> {
     let mut steps = vec![Step::Prepare];
     if c.install_server {
-        steps.extend([
-            Step::Download(Stream::Bin),
-            Step::Download(Stream::Resources),
-            Step::ServerKeys,
-        ]);
+        steps.extend([Step::ServerKeys, Step::Download(Stream::Resources)]);
     }
     if c.install_launcher {
         steps.push(Step::Download(Stream::Compass));
     }
     if c.patch_game {
-        steps.extend([Step::Download(Stream::Client(c.edition)), Step::Patch]);
+        steps.push(Step::Download(Stream::Client(c.edition)));
+    }
+    // Last, so no other step can fail between a new exe and the one that trusts its hash.
+    if c.install_server {
+        steps.push(Step::Download(Stream::Bin));
+    }
+    if c.patch_game {
+        steps.push(Step::Patch);
     }
     // After the patch step, so a drop there never costs a second UAC prompt here.
     if c.install_server && !writes_server(c) {
@@ -1143,6 +1146,27 @@ mod tests {
         assert_eq!(live.sha256, Server::hash(&install, &root).unwrap().sha256);
         assert_eq!(live.user_dir, root.join("kept"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_server_exe_lands_right_before_the_step_that_trusts_it() {
+        use open_shen_install::config::Preset;
+        let has_keys = |c: &Config| plan(c).iter().any(|s| matches!(s, Step::ServerKeys));
+        assert!(!has_keys(&Config::for_preset(Preset::ClientOnly)));
+        let patch = Config {
+            edition: Edition::Patch,
+            ..Config::default()
+        };
+        for c in [Config::default(), patch, Config::for_preset(Preset::ServerOnly)] {
+            let steps = plan(&c);
+            let at = |want: fn(&Step) -> bool| steps.iter().position(want).unwrap();
+            let bin = at(|s| matches!(s, Step::Download(Stream::Bin)));
+            assert!(at(|s| matches!(s, Step::ServerKeys)) < bin, "{steps:?}");
+            assert!(
+                matches!(steps[bin + 1], Step::Patch | Step::TrustServer),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
