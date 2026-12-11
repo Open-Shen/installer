@@ -7,7 +7,7 @@ use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, State};
-use open_shen_install::{detect, paths};
+use open_shen_install::{detect, keys, paths};
 
 use crate::system;
 
@@ -74,6 +74,7 @@ enum Step {
     Prepare,
     RestorePrevious,
     Download(Stream),
+    ServerKeys,
     Patch,
     CopyInstaller,
     Shortcut,
@@ -88,6 +89,7 @@ impl Step {
             Step::Prepare => "Preparing folders".into(),
             Step::RestorePrevious => "Restoring the previously patched game".into(),
             Step::Download(s) => format!("Downloading {}", s.label()),
+            Step::ServerKeys => "Creating server keys".into(),
             Step::Patch => "Patching the game".into(),
             Step::CopyInstaller => "Copying the uninstaller".into(),
             Step::Shortcut => "Adding the YS Compass shortcut".into(),
@@ -104,6 +106,7 @@ fn plan(c: &Config) -> Vec<Step> {
         steps.extend([
             Step::Download(Stream::Bin),
             Step::Download(Stream::Resources),
+            Step::ServerKeys,
         ]);
     }
     if c.install_launcher {
@@ -323,6 +326,12 @@ fn run_step(
             log(report, format!("Saved {} (sha256 {hash})", dest.display()));
             if matches!(stream, Stream::Bin | Stream::Compass) {
                 system::make_executable(&dest)?;
+            }
+            Ok(())
+        }
+        Step::ServerKeys => {
+            for key in keys::place(&keys::dir(&c.user_dir))? {
+                log(report, format!("Wrote {}", key.display()));
             }
             Ok(())
         }
@@ -1032,5 +1041,8 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Patching") || l.contains("server"))
         );
+        let server = Config::for_preset(open_shen_install::config::Preset::ServerOnly);
+        let labels: Vec<String> = plan(&server).iter().map(|s| s.label()).collect();
+        assert!(labels.contains(&"Creating server keys".to_string()));
     }
 }
