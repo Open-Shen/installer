@@ -7,11 +7,11 @@ use aws_lc_rs::rsa::{KeyPair, KeySize};
 use crate::error::{Error, fs_error};
 
 /// Open Shen's committed `resources/keys/client` set, the public halves the game encrypts to.
-const CLIENT_KEYS: [(&str, &[u8]); 4] = [
-    ("2", include_bytes!("../keys/client/2.der")),
-    ("3", include_bytes!("../keys/client/3.der")),
-    ("4", include_bytes!("../keys/client/4.der")),
-    ("5", include_bytes!("../keys/client/5.der")),
+const CLIENT_KEYS: [(u32, &[u8]); 4] = [
+    (2, include_bytes!("../keys/client/2.der")),
+    (3, include_bytes!("../keys/client/3.der")),
+    (4, include_bytes!("../keys/client/4.der")),
+    (5, include_bytes!("../keys/client/5.der")),
 ];
 
 /// Where the server, which runs from `<user_dir>/server`, reads its `keys_dir`.
@@ -31,14 +31,53 @@ pub fn place(dir: &Path) -> Result<Vec<PathBuf>, Error> {
             written.push(path);
         }
     }
+    let files = client_files(&client);
     for (id, der) in CLIENT_KEYS {
         let path = client.join(format!("{id}.der"));
-        let pem = client.join(format!("{id}.pem")).exists();
-        if !pem && !intact(&path)? && write(dir, &path, der)? {
+        let other = files.iter().any(|(p, n)| *n == Some(id) && *p != path);
+        if !other && !intact(&path)? && write(dir, &path, der)? {
             written.push(path);
         }
     }
     Ok(written)
+}
+
+/// Files in `client/` that stop the server: a name it reads no id from, or an id twice.
+pub fn rejected(dir: &Path) -> Vec<PathBuf> {
+    let files = client_files(&dir.join("client"));
+    let twice = |id| files.iter().filter(|(_, n)| *n == Some(id)).count() > 1;
+    files
+        .iter()
+        .filter(|(_, id)| id.is_none_or(twice))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Each file in `client/` with the id the server reads from its name, `03.der` being 3.
+fn client_files(client: &Path) -> Vec<(PathBuf, Option<u32>)> {
+    let Ok(entries) = std::fs::read_dir(client) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let id = name
+                .to_str()
+                .and_then(|n| n.rsplit_once('.'))
+                .filter(|(stem, ext)| {
+                    matches!(*ext, "der" | "pem")
+                        && !stem.is_empty()
+                        && stem.bytes().all(|b| b.is_ascii_digit())
+                })
+                .and_then(|(stem, _)| stem.parse().ok())
+                .filter(|_| path.is_file());
+            (path, id)
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 /// Is the `.der` at `path` whole? One a crash left empty or cut off is deleted to be redone.
@@ -199,6 +238,32 @@ mod tests {
             std::fs::read(dir.join("client/4.der")).unwrap(),
             CLIENT_KEYS[2].1
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_client_key_counts_by_the_id_the_server_reads() {
+        let root = scratch("ids");
+        let client = dir(&root).join("client");
+        std::fs::create_dir_all(client.join("7.der")).unwrap();
+        for name in ["03.der", "0004.pem", "readme.txt", ".der", "x5.der"] {
+            std::fs::write(client.join(name), b"mine").unwrap();
+        }
+        place(&dir(&root)).unwrap();
+        let exists = |name: &str| client.join(name).exists();
+        assert!(exists("2.der") && !exists("3.der") && !exists("4.der"));
+        let names = |dir: &Path| -> Vec<String> {
+            rejected(dir)
+                .iter()
+                .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(&dir(&root)),
+            [".der", "7.der", "readme.txt", "x5.der"]
+        );
+        std::fs::write(client.join("2.pem"), b"mine").unwrap();
+        assert_eq!(names(&dir(&root)).len(), 6);
         std::fs::remove_dir_all(root).unwrap();
     }
 

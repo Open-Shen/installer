@@ -339,8 +339,19 @@ fn run_step(
             Ok(())
         }
         Step::ServerKeys => {
-            for key in keys::place(&keys::dir(&c.user_dir))? {
+            let dir = keys::dir(&c.user_dir);
+            for key in keys::place(&dir)? {
                 log(report, format!("Wrote {}", key.display()));
+            }
+            for file in keys::rejected(&dir) {
+                warn(
+                    report,
+                    format!(
+                        "The server won't start until {} is moved out: client keys need \
+                         a number of their own as their name, then .der or .pem",
+                        file.display()
+                    ),
+                );
             }
             Ok(())
         }
