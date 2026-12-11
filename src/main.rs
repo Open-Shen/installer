@@ -213,6 +213,7 @@ fn run(command: Command) -> Result<()> {
             };
             let server = install::ServerKey::from_args(server)?;
             let prior = (prior != "-").then_some(prior.as_str());
+            server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::patch_game(
                 game.as_ref(),
                 client.as_ref(),
@@ -220,7 +221,7 @@ fn run(command: Command) -> Result<()> {
                 prior,
                 &print_note,
             )?;
-            server.apply(install_dir.as_ref(), None, &print_event)
+            Ok(())
         }
         Command::Restore(args) => {
             let [game, install_dir, sha, server @ ..] = args.as_slice() else {
@@ -228,8 +229,9 @@ fn run(command: Command) -> Result<()> {
             };
             let server = install::ServerKey::from_args(server)?;
             let sha = (sha != "-").then_some(sha.as_str());
+            server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
-            server.apply(install_dir.as_ref(), None, &print_event)
+            Ok(())
         }
     }
 }

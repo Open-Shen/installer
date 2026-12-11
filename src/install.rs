@@ -457,7 +457,7 @@ impl ServerKey {
         })
     }
 
-    /// Runs inside the elevated process on Windows, since HKLM needs admin.
+    /// Runs inside the elevated process on Windows, before the game is touched.
     pub fn apply(
         &self,
         install_dir: &Path,
@@ -514,10 +514,16 @@ fn patch_game_elevating(
         || plugins.as_deref().is_some_and(needs_elevation)
         || server.needs_admin(install_dir)?)
     {
-        let note = |note: Note| report(note.into());
-        let sha = astrolabe::patch_game(game, client, install_dir, prior, &note)?;
+        // Key first, so a failure here leaves the game unpatched and the state still true.
         server.apply(install_dir, wine_prefix, report)?;
-        return Ok(sha);
+        let note = |note: Note| report(note.into());
+        return Ok(astrolabe::patch_game(
+            game,
+            client,
+            install_dir,
+            prior,
+            &note,
+        )?);
     }
     log(
         report,
@@ -553,9 +559,15 @@ fn restore_game_elevating(
         || plugins.as_deref().is_some_and(needs_elevation)
         || server.needs_admin(install_dir)?)
     {
+        // Dropped first, so a failed restore doesn't leave the values behind.
+        server.apply(install_dir, wine_prefix, report)?;
         let note = |note: Note| report(note.into());
-        astrolabe::restore_game(game, install_dir, client_sha, &note)?;
-        return server.apply(install_dir, wine_prefix, report);
+        return Ok(astrolabe::restore_game(
+            game,
+            install_dir,
+            client_sha,
+            &note,
+        )?);
     }
     log(
         report,
@@ -819,6 +831,63 @@ mod tests {
         })
         .unwrap();
         assert!(patch.install_dir.is_absolute());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A fake game with a server installed beside it and a Wine prefix holding `system_reg`.
+    #[cfg(not(windows))]
+    fn fake_setup(root: &Path, system_reg: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let _ = std::fs::remove_dir_all(root);
+        let game = fake_game(root);
+        let (install, prefix) = (root.join("install"), root.join("pfx"));
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(paths::server_exe(&install), b"abc").unwrap();
+        std::fs::write(prefix.join("system.reg"), system_reg).unwrap();
+        (game, install, prefix)
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_server_key_leaves_the_game_unpatched() {
+        let root = std::env::temp_dir().join(format!("osi-key-first-{}", std::process::id()));
+        let (game, install, prefix) = fake_setup(&root, "not a registry file\n");
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(&astro, b"original").unwrap();
+        let client = root.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+        let server = ServerKey::Write(root.join("data"));
+        let patched = patch_game_elevating(
+            &game,
+            &client,
+            &install,
+            None,
+            &server,
+            Some(&prefix),
+            &quiet,
+        );
+        assert!(patched.is_err());
+        assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_failed_restore_still_drops_the_server_values() {
+        let root = std::env::temp_dir().join(format!("osi-drop-first-{}", std::process::id()));
+        let (game, install, prefix) = fake_setup(&root, "WINE REGISTRY Version 2\n");
+        let astro = paths::astrolabe(&game).unwrap();
+        std::fs::write(&astro, b"mod").unwrap();
+        // Two originals that differ stop the restore before it touches anything.
+        std::fs::write(astro.with_extension("dll.orig"), b"a").unwrap();
+        std::fs::write(game.join("AstrolabeOrig.dll"), b"b").unwrap();
+        let write = ServerKey::Write(root.join("data"));
+        write.apply(&install, Some(&prefix), &quiet).unwrap();
+        let drop = ServerKey::Drop(install.clone());
+        let restored = restore_game_elevating(&game, &install, None, &drop, Some(&prefix), &quiet);
+        assert!(restored.is_err());
+        let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(!system_reg.contains("Open Shen"), "{system_reg}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
