@@ -375,7 +375,14 @@ fn run_step(
             let prefix = wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()));
             let now = Server::hash(&c.install_dir, &c.user_dir)?;
             let server = rehash_key(locations::read_server(prefix).as_ref(), &now);
-            server_elevating(&server, &c.install_dir, prefix, report)
+            // A refused UAC prompt mustn't cost the uninstaller and state the steps after this.
+            if let Err(e) = server_elevating(&server, &c.install_dir, prefix, report) {
+                warn(
+                    report,
+                    format!("Couldn't update the trusted server hash: {e:#}"),
+                );
+            }
+            Ok(())
         }
         Step::CopyInstaller => {
             let me = std::env::current_exe()?;
