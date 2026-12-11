@@ -277,9 +277,6 @@ mod imp {
             }
             Err(e) => return Err(fs_error("read", file)(e)),
         };
-        if !text.starts_with("WINE REGISTRY") {
-            return Err(Error::NotWineRegistry(file.to_path_buf()));
-        }
         let mut out = String::with_capacity(text.len());
         let mut skipping = false;
         for line in text.split_inclusive('\n') {
@@ -291,6 +288,12 @@ mod imp {
             if !skipping {
                 out.push_str(line);
             }
+        }
+        if section.is_none() && out.len() == text.len() {
+            return Ok(());
+        }
+        if !text.starts_with("WINE REGISTRY") {
+            return Err(Error::NotWineRegistry(file.to_path_buf()));
         }
         if let Some(section) = section {
             if !out.ends_with("\n\n") {
@@ -394,6 +397,22 @@ mod tests {
             "{text}"
         );
         assert_eq!(user_reg_now(), user_reg);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropping_an_absent_section_leaves_the_file_alone() {
+        let root = std::env::temp_dir().join(format!("osi-noreg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("system.reg");
+        std::fs::write(&file, "not a registry file\n").unwrap();
+        imp::edit_reg(&file, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "not a registry file\n"
+        );
+        assert!(!root.join("system.reg.open-shen").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
