@@ -343,6 +343,8 @@ fn run_step(
             )?;
             *client_sha = Some(new_sha);
             write_state(c, client_sha, wine_prefix)?;
+            // Here rather than in the elevated step, which only touches the game and HKLM.
+            astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
         }
         Step::CopyInstaller => {
