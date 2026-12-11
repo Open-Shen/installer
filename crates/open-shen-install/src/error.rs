@@ -41,6 +41,8 @@ pub enum Error {
     Cancelled,
     #[error(transparent)]
     Toml(#[from] toml::ser::Error),
+    #[error("couldn't generate an RSA key")]
+    KeyGen,
     #[error("the game folder has no GenshinImpact_Data or YuanShen_Data")]
     NotAGame,
     #[error(
