@@ -373,10 +373,8 @@ fn run_step(
         }
         Step::TrustServer => {
             let prefix = wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()));
-            let now = Server::hash(&c.install_dir, &c.user_dir)?;
-            let server = rehash_key(locations::read_server(prefix).as_ref(), &now);
             // A refused UAC prompt mustn't cost the uninstaller and state the steps after this.
-            if let Err(e) = server_elevating(&server, &c.install_dir, prefix, report) {
+            if let Err(e) = trust_server_elevating(&c.install_dir, prefix, report) {
                 warn(
                     report,
                     format!("Couldn't update the trusted server hash: {e:#}"),
@@ -543,32 +541,50 @@ fn patch_key<'a>(
     }
 }
 
-/// Values that trust this install's server get the hash of the one just downloaded.
-fn rehash_key(live: Option<&Server>, now: &Server) -> ServerKey {
-    match live {
-        Some(live) if live.exe == now.exe && live.sha256 != now.sha256 => {
-            ServerKey::Write(live.user_dir.clone())
-        }
-        _ => ServerKey::Keep,
-    }
+/// What `__server` gets after its error file.
+pub fn server_args(install_dir: &Path) -> Vec<String> {
+    vec![install_dir.display().to_string()]
 }
 
-fn server_elevating(
-    server: &ServerKey,
+pub fn server_dir_arg(args: &[String]) -> Result<&Path> {
+    let [install_dir] = args else {
+        bail!("bad __server arguments")
+    };
+    Ok(Path::new(install_dir))
+}
+
+fn trust_server_elevating(
     install_dir: &Path,
     wine_prefix: Option<&Path>,
     report: Report,
 ) -> Result<()> {
-    if !server.needs_admin(install_dir)? {
-        return server.apply(install_dir, wine_prefix, report);
+    let Some(server) = locations::rehashed(install_dir, wine_prefix)? else {
+        return Ok(());
+    };
+    if !locations::server_needs_admin(Some(&server), install_dir) {
+        return trust_server(install_dir, wine_prefix, report);
     }
     log(
         report,
         "Updating the trusted server needs administrator permission, asking Windows",
     );
-    let mut args = vec![install_dir.display().to_string()];
-    args.extend(server.to_args());
-    run_elevated("server", &args)
+    run_elevated("server", &server_args(install_dir))
+}
+
+/// The elevated `__server`: hashes the exe itself and changes only values already naming it.
+pub fn trust_server(install_dir: &Path, wine_prefix: Option<&Path>, report: Report) -> Result<()> {
+    if let Some(server) = locations::rehashed(install_dir, wine_prefix)? {
+        locations::write_server(&server, wine_prefix)?;
+        log(
+            report,
+            format!(
+                "Trusted {} (sha256 {}) for the offline client",
+                server.exe.display(),
+                server.sha256
+            ),
+        );
+    }
+    Ok(())
 }
 
 fn needs_elevation(dir: &Path) -> bool {
@@ -1082,33 +1098,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_server_rehashes_only_values_that_trust_it() {
-        let now = Server {
-            exe: "/install/open-shen".into(),
-            sha256: "new".into(),
-            user_dir: "/data".into(),
-        };
-        let stale = Server {
-            sha256: "old".into(),
-            user_dir: "/elsewhere".into(),
-            ..now.clone()
-        };
-        let write = ServerKey::Write("/elsewhere".into());
-        assert_eq!(rehash_key(Some(&stale), &now), write);
-        let current = Server {
-            user_dir: "/elsewhere".into(),
-            ..now.clone()
-        };
-        assert_eq!(rehash_key(Some(&current), &now), ServerKey::Keep);
-        let other = Server {
-            exe: "/other/open-shen".into(),
-            ..stale
-        };
-        assert_eq!(rehash_key(Some(&other), &now), ServerKey::Keep);
-        assert_eq!(rehash_key(None, &now), ServerKey::Keep);
-    }
-
-    #[test]
     fn only_a_server_install_that_writes_no_values_checks_them() {
         use open_shen_install::config::Preset;
         let checks = |c: &Config| plan(c).iter().any(|s| matches!(s, Step::TrustServer));
@@ -1125,7 +1114,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn a_replaced_server_gets_its_hash_rewritten() {
+    fn values_from_an_install_with_no_state_get_the_new_hash() {
         let root = std::env::temp_dir().join(format!("osi-rehash-{}", std::process::id()));
         let (_, install, prefix) = fake_setup(&root, "WINE REGISTRY Version 2\n");
         let stale = Server {
@@ -1152,6 +1141,22 @@ mod tests {
         let live = locations::read_server(Some(&prefix)).unwrap();
         assert_eq!(live.sha256, Server::hash(&install, &root).unwrap().sha256);
         assert_eq!(live.user_dir, root.join("kept"));
+        let other = Config {
+            install_dir: root.join("other"),
+            ..c
+        };
+        std::fs::create_dir_all(&other.install_dir).unwrap();
+        std::fs::write(paths::server_exe(&other.install_dir), b"x").unwrap();
+        run_step(
+            Step::TrustServer,
+            &other,
+            None,
+            Some(&prefix),
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
+        assert_eq!(locations::read_server(Some(&prefix)), Some(live));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1164,7 +1169,11 @@ mod tests {
             edition: Edition::Patch,
             ..Config::default()
         };
-        for c in [Config::default(), patch, Config::for_preset(Preset::ServerOnly)] {
+        for c in [
+            Config::default(),
+            patch,
+            Config::for_preset(Preset::ServerOnly),
+        ] {
             let steps = plan(&c);
             let at = |want: fn(&Step) -> bool| steps.iter().position(want).unwrap();
             let bin = at(|s| matches!(s, Step::Download(Stream::Bin)));

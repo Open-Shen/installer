@@ -255,11 +255,7 @@ fn run(command: Command) -> Result<()> {
             Ok(())
         }),
         Command::Server(args) => report_to(&args, |args| {
-            let [install_dir, server @ ..] = args else {
-                bail!("bad __server arguments")
-            };
-            let server = install::ServerKey::from_args(server)?;
-            server.apply(install_dir.as_ref(), None, &print_event)
+            install::trust_server(install::server_dir_arg(args)?, None, &print_event)
         }),
     }
 }

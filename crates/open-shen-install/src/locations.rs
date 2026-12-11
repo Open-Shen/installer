@@ -32,6 +32,16 @@ fn names_server(exe: &Path, install_dir: &Path) -> bool {
     }
 }
 
+/// The values with `ServerSha256` of `install_dir`'s server now, if they name it and it changed.
+pub fn rehashed(install_dir: &Path, wine_prefix: Option<&Path>) -> Result<Option<Server>, Error> {
+    let Some(live) = read_server(wine_prefix).filter(|s| names_server(&s.exe, install_dir)) else {
+        return Ok(None);
+    };
+    let exe = crate::paths::server_exe(install_dir);
+    let sha256 = crate::astrolabe::sha256_file(&exe).map_err(fs_error("read", &exe))?;
+    Ok((live.sha256 != sha256).then_some(Server { sha256, ..live }))
+}
+
 impl Server {
     /// Hashes the server exe in `install_dir` as it is now, so call it after the download.
     pub fn hash(install_dir: &Path, user_dir: &Path) -> Result<Self, Error> {
