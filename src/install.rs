@@ -915,11 +915,8 @@ mod tests {
 
     #[test]
     fn only_offline_with_install_locations_writes_the_server_key() {
-        let offline = Config {
-            user_dir: "/data".into(),
-            ..Config::default()
-        }
-        .normalized();
+        // Not normalized, so each term is tested on its own.
+        let offline = Config::default();
         assert!(writes_server(&offline));
         let patch = Config {
             edition: Edition::Patch,
@@ -928,14 +925,13 @@ mod tests {
         let no_registry = Config {
             registry: false,
             ..offline.clone()
-        }
-        .normalized();
+        };
         let no_patching = Config {
             patch_game: false,
-            ..offline.clone()
-        }
-        .normalized();
-        for c in [patch, no_registry, no_patching] {
+            ..offline
+        };
+        let client_only = Config::for_preset(open_shen_install::config::Preset::ClientOnly);
+        for c in [patch, no_registry, no_patching, client_only] {
             assert!(!writes_server(&c), "{c:?}");
         }
     }
