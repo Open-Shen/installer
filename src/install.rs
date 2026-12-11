@@ -372,7 +372,7 @@ fn run_step(
             Ok(paths::remove_file_quiet(&staged)?)
         }
         Step::TrustServer => {
-            let prefix = wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()));
+            let prefix = kept_prefix(prior, wine_prefix);
             // A refused UAC prompt mustn't cost the uninstaller and state the steps after this.
             if let Err(e) = trust_server_elevating(&c.install_dir, prefix, report) {
                 warn(
@@ -406,8 +406,13 @@ fn run_step(
         Step::Programs => {
             system::add_to_programs(&paths::installer_exe(&c.install_dir), &c.install_dir)
         }
-        Step::Finish => write_state(c, client_sha, wine_prefix),
+        Step::Finish => write_state(c, client_sha, kept_prefix(prior, wine_prefix)),
     }
+}
+
+/// A run with no game to find a prefix from keeps the one the last install used.
+fn kept_prefix<'a>(prior: Option<&'a State>, wine_prefix: Option<&'a Path>) -> Option<&'a Path> {
+    wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()))
 }
 
 fn write_state(c: &Config, client_sha: &Option<String>, wine_prefix: Option<&Path>) -> Result<()> {
@@ -1196,6 +1201,27 @@ mod tests {
                 "{steps:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_run_without_a_prefix_saves_the_last_one() {
+        let root = std::env::temp_dir().join(format!("osi-keep-pfx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let c = Config {
+            preset: open_shen_install::config::Preset::ServerOnly,
+            install_dir: root.clone(),
+            ..Config::default()
+        }
+        .normalized();
+        std::fs::create_dir_all(&root).unwrap();
+        let prior = State {
+            wine_prefix: Some("/pfx".into()),
+            ..State::default()
+        };
+        run_step(Step::Finish, &c, Some(&prior), None, &mut None, &quiet).unwrap();
+        let saved = state::read(&root).unwrap();
+        assert_eq!(saved.wine_prefix.as_deref(), Some(Path::new("/pfx")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
