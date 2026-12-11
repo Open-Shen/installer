@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::encoding::AsDer as _;
@@ -53,9 +54,17 @@ fn generate() -> Result<Vec<u8>, Error> {
 fn write(dir: &Path, name: &str, der: &[u8]) -> Result<PathBuf, Error> {
     let tmp = dir.join(".open-shen-key.part");
     let path = dir.join(name);
-    std::fs::write(&tmp, der).map_err(fs_error("write", &tmp))?;
+    write_new(&tmp, der).map_err(fs_error("write", &tmp))?;
     std::fs::rename(&tmp, &path).map_err(fs_error("write", &path))?;
     Ok(path)
+}
+
+fn write_new(path: &Path, der: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(der)
 }
 
 #[cfg(test)]
@@ -106,6 +115,23 @@ mod tests {
             PublicKey::from_public_key_der(&der).unwrap();
         }
         assert_eq!(listing(&dir), ["client", "password.der", "server.der"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_the_keys() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch("mode");
+        let dir = dir(&root);
+        place(&dir).unwrap();
+        for name in ["server.der", "password.der"] {
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
