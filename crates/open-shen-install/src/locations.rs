@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub use imp::{read, remove, remove_server, server_needs_admin, write, write_server};
+pub use imp::{read, read_server, remove, remove_server, server_needs_admin, write, write_server};
 
 use crate::error::{Error, fs_error};
 
@@ -90,7 +90,8 @@ mod imp {
         Ok(())
     }
 
-    fn read_server() -> Option<Server> {
+    /// The values the offline client trusts now, from the 64-bit view.
+    pub fn read_server(_wine_prefix: Option<&Path>) -> Option<Server> {
         let key = hklm()
             .open_subkey_with_flags(KEY, KEY_READ | KEY_WOW64_64KEY)
             .ok()?;
@@ -104,12 +105,12 @@ mod imp {
     }
 
     fn points_into(install_dir: &Path) -> bool {
-        read_server().is_some_and(|s| s.exe == paths::server_exe(install_dir))
+        read_server(None).is_some_and(|s| s.exe == paths::server_exe(install_dir))
     }
 
     /// Needs admin unless the values already match. Always the 64-bit view, which the game reads.
     pub fn write_server(server: &Server, _wine_prefix: Option<&Path>) -> Result<(), Error> {
-        if read_server().as_ref() == Some(server) {
+        if read_server(None).as_ref() == Some(server) {
             return Ok(());
         }
         let (key, _) = hklm()
@@ -154,7 +155,7 @@ mod imp {
     /// Does writing `want` (None: dropping `install_dir`'s values) change HKLM and need UAC?
     pub fn server_needs_admin(want: Option<&Server>, install_dir: &Path) -> bool {
         let change = match want {
-            Some(server) => read_server().as_ref() != Some(server),
+            Some(server) => read_server(None).as_ref() != Some(server),
             None => points_into(install_dir),
         };
         let writable = match hklm().open_subkey_with_flags(KEY, KEY_SET_VALUE | KEY_WOW64_64KEY) {
@@ -236,6 +237,23 @@ mod imp {
         edit_reg(&prefix.join("system.reg"), Some(&reg_section(&values)))
     }
 
+    /// The values in the prefix's system.reg, with `Z:\` paths mapped back to Unix ones.
+    pub fn read_server(wine_prefix: Option<&Path>) -> Option<Server> {
+        let text = std::fs::read_to_string(wine_prefix?.join("system.reg")).ok()?;
+        let values = reg_values(&text);
+        let get = |name: &str| {
+            values
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        Some(Server {
+            exe: unix_path(get("ServerPath")?),
+            sha256: get("ServerSha256").unwrap_or_default().into(),
+            user_dir: get("UserDir").map(unix_path).unwrap_or_default(),
+        })
+    }
+
     /// Drops the values only while they point at the server in `install_dir`.
     pub fn remove_server(install_dir: &Path, wine_prefix: Option<&Path>) -> Result<(), Error> {
         let Some(prefix) = wine_prefix else {
@@ -260,6 +278,59 @@ mod imp {
     /// `/home/a/b` -> `Z:\home\a\b`, the path the game sees under Wine.
     pub(super) fn wine_path(path: &Path) -> String {
         format!("Z:{}", path.display()).replace('/', "\\")
+    }
+
+    /// The reverse of `wine_path`; a path on another drive is kept as written.
+    fn unix_path(path: &str) -> PathBuf {
+        match path.strip_prefix("Z:").or_else(|| path.strip_prefix("z:")) {
+            Some(rest) => rest.replace('\\', "/").into(),
+            None => path.into(),
+        }
+    }
+
+    /// The `"name"="value"` lines of our section, unescaped.
+    fn reg_values(text: &str) -> Vec<(String, String)> {
+        let mut inside = false;
+        let mut values = Vec::new();
+        for line in text.lines() {
+            if line.starts_with('[') {
+                inside = line
+                    .to_ascii_lowercase()
+                    .starts_with("[software\\\\open shen]");
+            } else if inside
+                && let Some((name, value)) = line.split_once("\"=\"")
+                && let (Some(name), Some(value)) = (name.strip_prefix('"'), value.strip_suffix('"'))
+            {
+                values.push((name.to_owned(), reg_unescape(value)));
+            }
+        }
+        values
+    }
+
+    /// Wine writes `\x` with up to 4 hex digits, fewer when no hex digit follows.
+    fn reg_unescape(s: &str) -> String {
+        let mut units = Vec::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            match (c, chars.clone().next()) {
+                ('\\', Some('x')) => {
+                    let rest = &chars.as_str()[1..];
+                    let digits = rest
+                        .bytes()
+                        .take_while(u8::is_ascii_hexdigit)
+                        .take(4)
+                        .count();
+                    units.push(u16::from_str_radix(&rest[..digits], 16).unwrap_or(0));
+                    chars = rest[digits..].chars();
+                }
+                ('\\', Some(escaped)) => {
+                    chars.next();
+                    units.extend(escaped.encode_utf16(&mut [0; 2]).iter());
+                }
+                _ => units.extend(c.encode_utf16(&mut [0; 2]).iter()),
+            }
+        }
+        String::from_utf16_lossy(&units)
     }
 
     /// user.reg string escaping: backslash and quote escaped, non-ASCII as 4-digit \x units.
@@ -450,6 +521,43 @@ mod tests {
             "not a registry file\n"
         );
         assert!(!root.join("system.reg.open-shen").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn server_values_read_back_as_written() {
+        let root = std::env::temp_dir().join(format!("osi-readsrv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (prefix, install) = (root.join("pfx"), root.join("Open \"Shen\" données"));
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        assert_eq!(read_server(Some(&prefix)), None);
+        std::fs::write(prefix.join("system.reg"), "WINE REGISTRY Version 2\n").unwrap();
+        assert_eq!(read_server(Some(&prefix)), None);
+        std::fs::write(crate::paths::server_exe(&install), b"abc").unwrap();
+        let server = Server::hash(&install, &root.join("data")).unwrap();
+        write_server(&server, Some(&prefix)).unwrap();
+        assert_eq!(read_server(Some(&prefix)), Some(server));
+        assert_eq!(read_server(None), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn server_values_survive_wineserver_rewriting_them() {
+        let root = std::env::temp_dir().join(format!("osi-winesrv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let text = "WINE REGISTRY Version 2\n\n[Software\\\\Open Shen] 1733900000\n#time=1db\n\
+                    \"ServerPath\"=\"Z:\\\\home\\\\\\xe9\\\\open-shen\"\n\
+                    \"UserDir\"=\"Z:\\\\home\\\\\\x00e9a\"\n\n\
+                    [Software\\\\Other] 1\n\"ServerSha256\"=\"no\"\n";
+        std::fs::write(root.join("system.reg"), text).unwrap();
+        let want = Server {
+            exe: "/home/é/open-shen".into(),
+            sha256: String::new(),
+            user_dir: "/home/éa".into(),
+        };
+        assert_eq!(read_server(Some(&root)), Some(want));
         std::fs::remove_dir_all(root).unwrap();
     }
 
