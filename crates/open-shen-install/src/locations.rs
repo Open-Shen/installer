@@ -122,7 +122,9 @@ mod imp {
         let [path, sha, user] = SERVER_VALUES;
         set(&key, "HKLM", path, &server.exe.as_os_str())?;
         set(&key, "HKLM", sha, &server.sha256)?;
-        set(&key, "HKLM", user, &server.user_dir.as_os_str())?;
+        if !server.user_dir.as_os_str().is_empty() {
+            set(&key, "HKLM", user, &server.user_dir.as_os_str())?;
+        }
         Ok(())
     }
 
@@ -229,11 +231,14 @@ mod imp {
         let Some(prefix) = wine_prefix else {
             return Ok(());
         };
-        let values = [
+        let mut values = vec![
             ("ServerPath", wine_path(&server.exe)),
             ("ServerSha256", server.sha256.clone()),
-            ("UserDir", wine_path(&server.user_dir)),
         ];
+        // Empty only when read back from values that had none.
+        if !server.user_dir.as_os_str().is_empty() {
+            values.push(("UserDir", wine_path(&server.user_dir)));
+        }
         edit_reg(&prefix.join("system.reg"), Some(&reg_section(&values)))
     }
 
@@ -275,9 +280,13 @@ mod imp {
         false
     }
 
-    /// `/home/a/b` -> `Z:\home\a\b`, the path the game sees under Wine.
+    /// `/home/a/b` -> `Z:\home\a\b`, the path the game sees under Wine; `C:\x` stays as is.
     pub(super) fn wine_path(path: &Path) -> String {
-        format!("Z:{}", path.display()).replace('/', "\\")
+        let path = path.display().to_string();
+        match path.as_bytes() {
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => path,
+            _ => format!("Z:{path}").replace('/', "\\"),
+        }
     }
 
     /// The reverse of `wine_path`; a path on another drive is kept as written.
@@ -564,5 +573,27 @@ mod tests {
     #[test]
     fn wine_path_maps_to_z_drive() {
         assert_eq!(imp::wine_path(Path::new("/home/u/x")), "Z:\\home\\u\\x");
+        assert_eq!(imp::wine_path(Path::new("C:\\x")), "C:\\x");
+    }
+
+    #[test]
+    fn rewritten_values_keep_a_drive_path_and_a_missing_user_dir() {
+        let root = std::env::temp_dir().join(format!("osi-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for user_dir in ["\"UserDir\"=\"C:\\\\x\"\n", ""] {
+            let text = format!(
+                "WINE REGISTRY Version 2\n\n[Software\\\\Open Shen] 1\n\
+                 \"ServerPath\"=\"Z:\\\\x\\\\open-shen\"\n{user_dir}"
+            );
+            std::fs::write(root.join("system.reg"), text).unwrap();
+            let server = read_server(Some(&root)).unwrap();
+            write_server(&server, Some(&root)).unwrap();
+            let text = std::fs::read_to_string(root.join("system.reg")).unwrap();
+            assert!(text.contains(user_dir), "{text}");
+            assert_eq!(text.contains("UserDir"), !user_dir.is_empty(), "{text}");
+            assert_eq!(read_server(Some(&root)), Some(server));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
