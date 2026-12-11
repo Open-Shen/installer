@@ -671,10 +671,23 @@ fn restore_game_elevating(
     run_elevated("restore", &args)
 }
 
+pub fn elevated_error_file() -> PathBuf {
+    std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()))
+}
+
+/// The elevated step writes its error only to a file `elevated_error_file` could have named.
+pub fn is_elevated_error_file(path: &Path) -> bool {
+    let pid = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("open-shen-elevated-")?.strip_suffix(".txt"));
+    path.parent() == Some(std::env::temp_dir().as_path())
+        && pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
+}
+
 /// Runs `__<step>` elevated and reads its error back from the file `report_to` writes.
 fn run_elevated(step: &str, args: &[String]) -> Result<()> {
-    let error_file =
-        std::env::temp_dir().join(format!("open-shen-elevated-{}.txt", std::process::id()));
+    let error_file = elevated_error_file();
     paths::remove_file_quiet(&error_file)?;
     let (command, error_path) = (format!("__{step}"), error_file.display().to_string());
     let mut all = vec![command.as_str(), error_path.as_str()];

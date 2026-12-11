@@ -191,6 +191,9 @@ fn report_to(args: &[String], step: impl FnOnce(&[String]) -> Result<()>) -> Res
     let [error_file, rest @ ..] = args else {
         bail!("missing the error file")
     };
+    if !install::is_elevated_error_file(error_file.as_ref()) {
+        bail!("{error_file} isn't the installer's error file in the temp folder");
+    }
     let result = step(rest);
     if let Err(e) = &result {
         // create_new, so a file someone put there first is never written through.
@@ -324,10 +327,8 @@ mod tests {
 
     #[test]
     fn elevated_errors_reach_the_named_file() {
-        let dir = std::env::temp_dir().join(format!("osi-elevated-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("error.txt");
+        let file = install::elevated_error_file();
+        let _ = std::fs::remove_file(&file);
         let args = [file.display().to_string(), "x".into()];
         report_to(&args, |rest| {
             assert_eq!(rest, ["x"]);
@@ -343,7 +344,32 @@ mod tests {
         // Never written through something already there.
         let _ = report_to(&args, |_| bail!("again"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "patch: no access");
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let dir = std::env::temp_dir().join(format!("osi-elevated-{}", std::process::id()));
+        for elsewhere in [
+            dir.join("open-shen-elevated-1.txt"),
+            dir.join("../open-shen-elevated-1.txt"),
+        ] {
+            let args = [elsewhere.display().to_string()];
+            assert!(report_to(&args, |_| panic!("ran the step")).is_err());
+            assert!(!elsewhere.exists());
+        }
+    }
+
+    #[test]
+    fn server_arguments_reach_the_elevated_step_unchanged() {
+        let dir = std::path::Path::new("C:\\Open \"Shen\" \\x");
+        let error = install::elevated_error_file().display().to_string();
+        let mut argv = vec!["__server".to_string(), error];
+        argv.extend(install::server_args(dir));
+        let Command::Server(args) = parse(&argv).unwrap() else {
+            panic!("not __server")
+        };
+        report_to(&args, |rest| {
+            assert_eq!(install::server_dir_arg(rest).unwrap(), dir);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
