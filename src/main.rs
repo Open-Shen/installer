@@ -38,6 +38,7 @@ enum Command {
     Uninstall(Option<PathBuf>),
     Patch(Vec<String>),
     Restore(Vec<String>),
+    Server(Vec<String>),
 }
 
 fn parse(args: &[String]) -> Result<Command> {
@@ -49,6 +50,7 @@ fn parse(args: &[String]) -> Result<Command> {
     match first {
         "__patch" => return Ok(Command::Patch(rest.to_vec())),
         "__restore" => return Ok(Command::Restore(rest.to_vec())),
+        "__server" => return Ok(Command::Server(rest.to_vec())),
         _ => {}
     }
     let mut config = None;
@@ -251,6 +253,13 @@ fn run(command: Command) -> Result<()> {
             server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
             Ok(())
+        }),
+        Command::Server(args) => report_to(&args, |args| {
+            let [install_dir, server @ ..] = args else {
+                bail!("bad __server arguments")
+            };
+            let server = install::ServerKey::from_args(server)?;
+            server.apply(install_dir.as_ref(), None, &print_event)
         }),
     }
 }

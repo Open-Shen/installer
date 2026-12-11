@@ -76,6 +76,7 @@ enum Step {
     Download(Stream),
     ServerKeys,
     Patch,
+    TrustServer,
     CopyInstaller,
     Shortcut,
     Registry,
@@ -91,6 +92,7 @@ impl Step {
             Step::Download(s) => format!("Downloading {}", s.label()),
             Step::ServerKeys => "Creating server keys".into(),
             Step::Patch => "Patching the game".into(),
+            Step::TrustServer => "Updating the trusted server".into(),
             Step::CopyInstaller => "Copying the uninstaller".into(),
             Step::Shortcut => "Adding the YS Compass shortcut".into(),
             Step::Registry => "Saving install locations".into(),
@@ -114,6 +116,10 @@ fn plan(c: &Config) -> Vec<Step> {
     }
     if c.patch_game {
         steps.extend([Step::Download(Stream::Client(c.edition)), Step::Patch]);
+    }
+    // After the patch step, so a drop there never costs a second UAC prompt here.
+    if c.install_server && !writes_server(c) {
+        steps.push(Step::TrustServer);
     }
     let optional = [
         (c.copy_installer, Step::CopyInstaller),
@@ -362,6 +368,12 @@ fn run_step(
             astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
         }
+        Step::TrustServer => {
+            let prefix = wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()));
+            let now = Server::hash(&c.install_dir, &c.user_dir)?;
+            let server = rehash_key(locations::read_server(prefix).as_ref(), &now);
+            server_elevating(&server, &c.install_dir, prefix, report)
+        }
         Step::CopyInstaller => {
             let me = std::env::current_exe()?;
             let dest = paths::installer_exe(&c.install_dir);
@@ -519,6 +531,34 @@ fn patch_key<'a>(
         ServerKey::Keep => (ServerKey::Keep, None),
         drop => (drop, prior.and_then(|p| p.wine_prefix.as_deref())),
     }
+}
+
+/// Values that trust this install's server get the hash of the one just downloaded.
+fn rehash_key(live: Option<&Server>, now: &Server) -> ServerKey {
+    match live {
+        Some(live) if live.exe == now.exe && live.sha256 != now.sha256 => {
+            ServerKey::Write(live.user_dir.clone())
+        }
+        _ => ServerKey::Keep,
+    }
+}
+
+fn server_elevating(
+    server: &ServerKey,
+    install_dir: &Path,
+    wine_prefix: Option<&Path>,
+    report: Report,
+) -> Result<()> {
+    if !server.needs_admin(install_dir)? {
+        return server.apply(install_dir, wine_prefix, report);
+    }
+    log(
+        report,
+        "Updating the trusted server needs administrator permission, asking Windows",
+    );
+    let mut args = vec![install_dir.display().to_string()];
+    args.extend(server.to_args());
+    run_elevated("server", &args)
 }
 
 fn needs_elevation(dir: &Path) -> bool {
@@ -1029,6 +1069,80 @@ mod tests {
             patch_key(&patch, Some(&never_wrote), pfx),
             (ServerKey::Keep, None)
         );
+    }
+
+    #[test]
+    fn a_new_server_rehashes_only_values_that_trust_it() {
+        let now = Server {
+            exe: "/install/open-shen".into(),
+            sha256: "new".into(),
+            user_dir: "/data".into(),
+        };
+        let stale = Server {
+            sha256: "old".into(),
+            user_dir: "/elsewhere".into(),
+            ..now.clone()
+        };
+        let write = ServerKey::Write("/elsewhere".into());
+        assert_eq!(rehash_key(Some(&stale), &now), write);
+        let current = Server {
+            user_dir: "/elsewhere".into(),
+            ..now.clone()
+        };
+        assert_eq!(rehash_key(Some(&current), &now), ServerKey::Keep);
+        let other = Server {
+            exe: "/other/open-shen".into(),
+            ..stale
+        };
+        assert_eq!(rehash_key(Some(&other), &now), ServerKey::Keep);
+        assert_eq!(rehash_key(None, &now), ServerKey::Keep);
+    }
+
+    #[test]
+    fn only_a_server_install_that_writes_no_values_checks_them() {
+        use open_shen_install::config::Preset;
+        let checks = |c: &Config| plan(c).iter().any(|s| matches!(s, Step::TrustServer));
+        let patch = Config {
+            edition: Edition::Patch,
+            ..Config::default()
+        };
+        assert!(checks(&Config::for_preset(Preset::ServerOnly)) && checks(&patch));
+        assert!(!checks(&Config::default()) && !checks(&Config::for_preset(Preset::ClientOnly)));
+        let steps = plan(&patch);
+        let at = |want: fn(&Step) -> bool| steps.iter().position(want).unwrap();
+        assert!(at(|s| matches!(s, Step::Patch)) < at(|s| matches!(s, Step::TrustServer)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_replaced_server_gets_its_hash_rewritten() {
+        let root = std::env::temp_dir().join(format!("osi-rehash-{}", std::process::id()));
+        let (_, install, prefix) = fake_setup(&root, "WINE REGISTRY Version 2\n");
+        let stale = Server {
+            sha256: "old".into(),
+            ..Server::hash(&install, &root.join("kept")).unwrap()
+        };
+        locations::write_server(&stale, Some(&prefix)).unwrap();
+        let c = Config {
+            preset: open_shen_install::config::Preset::ServerOnly,
+            install_dir: install.clone(),
+            user_dir: root.join("data"),
+            ..Config::default()
+        }
+        .normalized();
+        run_step(
+            Step::TrustServer,
+            &c,
+            None,
+            Some(&prefix),
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
+        let live = locations::read_server(Some(&prefix)).unwrap();
+        assert_eq!(live.sha256, Server::hash(&install, &root).unwrap().sha256);
+        assert_eq!(live.user_dir, root.join("kept"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
