@@ -42,13 +42,13 @@ mod imp {
 
     use winreg::RegKey;
     use winreg::enums::{
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY, KEY_SET_VALUE,
-        KEY_WOW64_64KEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY, KEY_READ,
+        KEY_SET_VALUE, KEY_WOW64_64KEY,
     };
     use winreg::types::ToRegValue;
 
     use super::{Locations, Server};
-    use crate::Error;
+    use crate::{Error, paths};
 
     const KEY: &str = "Software\\Open Shen";
     const SERVER_VALUES: [&str; 3] = ["ServerPath", "ServerSha256", "UserDir"];
@@ -90,8 +90,28 @@ mod imp {
         Ok(())
     }
 
-    /// Needs admin. Always the 64-bit view, which is the one the game reads.
+    fn read_server() -> Option<Server> {
+        let key = hklm()
+            .open_subkey_with_flags(KEY, KEY_READ | KEY_WOW64_64KEY)
+            .ok()?;
+        let [path, sha, user] = SERVER_VALUES;
+        let get = |name: &str| key.get_value::<String, _>(name).ok();
+        Some(Server {
+            exe: get(path)?.into(),
+            sha256: get(sha).unwrap_or_default(),
+            user_dir: get(user).unwrap_or_default().into(),
+        })
+    }
+
+    fn points_into(install_dir: &Path) -> bool {
+        read_server().is_some_and(|s| s.exe == paths::server_exe(install_dir))
+    }
+
+    /// Needs admin unless the values already match. Always the 64-bit view, which the game reads.
     pub fn write_server(server: &Server, _wine_prefix: Option<&Path>) -> Result<(), Error> {
+        if read_server().as_ref() == Some(server) {
+            return Ok(());
+        }
         let (key, _) = hklm()
             .create_subkey_with_flags(KEY, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
             .map_err(|source| Error::CreateKey {
@@ -105,8 +125,11 @@ mod imp {
         Ok(())
     }
 
-    /// Drops our HKLM values, then the key once nothing else is left in it.
-    pub fn remove_server(_wine_prefix: Option<&Path>) -> Result<(), Error> {
+    /// Drops the values while they point into `install_dir`, then the key once it's empty.
+    pub fn remove_server(install_dir: &Path, _wine_prefix: Option<&Path>) -> Result<(), Error> {
+        if !points_into(install_dir) {
+            return Ok(());
+        }
         let key = match hklm().open_subkey_with_flags(KEY, KEY_ALL_ACCESS | KEY_WOW64_64KEY) {
             Err(e) if e.kind() == NotFound => return Ok(()),
             r => r?,
@@ -128,18 +151,20 @@ mod imp {
         Ok(())
     }
 
-    /// True when writing (or, with `write` false, dropping) the HKLM values needs UAC.
-    pub fn server_needs_admin(write: bool) -> bool {
-        match hklm().open_subkey_with_flags(KEY, KEY_SET_VALUE | KEY_WOW64_64KEY) {
-            Ok(_) => false,
-            Err(e) if e.kind() == NotFound => {
-                write
-                    && hklm()
-                        .open_subkey_with_flags("Software", KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY)
-                        .is_err()
-            }
-            Err(_) => true,
-        }
+    /// Does writing `want` (None: dropping `install_dir`'s values) change HKLM and need UAC?
+    pub fn server_needs_admin(want: Option<&Server>, install_dir: &Path) -> bool {
+        let change = match want {
+            Some(server) => read_server().as_ref() != Some(server),
+            None => points_into(install_dir),
+        };
+        let writable = match hklm().open_subkey_with_flags(KEY, KEY_SET_VALUE | KEY_WOW64_64KEY) {
+            Ok(_) => true,
+            Err(e) if e.kind() == NotFound => hklm()
+                .open_subkey_with_flags("Software", KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY)
+                .is_ok(),
+            Err(_) => false,
+        };
+        change && !writable
     }
 
     pub fn read() -> Option<Locations> {
@@ -211,15 +236,24 @@ mod imp {
         edit_reg(&prefix.join("system.reg"), Some(&reg_section(&values)))
     }
 
-    pub fn remove_server(wine_prefix: Option<&Path>) -> Result<(), Error> {
-        match wine_prefix {
-            Some(prefix) => edit_reg(&prefix.join("system.reg"), None),
-            None => Ok(()),
+    /// Drops the values only while they point at the server in `install_dir`.
+    pub fn remove_server(install_dir: &Path, wine_prefix: Option<&Path>) -> Result<(), Error> {
+        let Some(prefix) = wine_prefix else {
+            return Ok(());
+        };
+        let file = prefix.join("system.reg");
+        let exe = reg_escape(&wine_path(&paths::server_exe(install_dir)));
+        match std::fs::read_to_string(&file) {
+            Ok(text) if text.contains(&format!("\"ServerPath\"=\"{exe}\"\n")) => {
+                edit_reg(&file, None)
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fs_error("read", &file)(e)),
+            _ => Ok(()),
         }
     }
 
     /// Wine has no UAC, and the prefix belongs to the user anyway.
-    pub fn server_needs_admin(_write: bool) -> bool {
+    pub fn server_needs_admin(_want: Option<&Server>, _install_dir: &Path) -> bool {
         false
     }
 
@@ -390,7 +424,10 @@ mod tests {
         let user_reg_now = || std::fs::read_to_string(prefix.join("user.reg")).unwrap();
         assert_eq!(user_reg_now(), user_reg);
 
-        remove_server(Some(&prefix)).unwrap();
+        remove_server(&root.join("other"), Some(&prefix)).unwrap();
+        let text = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+        assert!(text.contains("ServerSha256"), "{text}");
+        remove_server(&install, Some(&prefix)).unwrap();
         let text = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
         assert!(
             !text.contains("Open Shen") && text.contains("Classes"),
