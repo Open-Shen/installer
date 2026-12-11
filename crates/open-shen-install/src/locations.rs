@@ -98,7 +98,7 @@ mod imp {
         paths::remove_file_quiet(&file)?;
         let _ = std::fs::remove_dir(file.parent().expect("has parent"));
         if let Some(prefix) = wine_prefix {
-            edit_user_reg(prefix, None)?;
+            edit_reg(&prefix.join("user.reg"), None)?;
         }
         Ok(())
     }
@@ -132,29 +132,33 @@ mod imp {
         if let Some(game) = &loc.game_dir {
             values.push(("GameDir", wine_path(game)));
         }
+        edit_reg(&prefix.join("user.reg"), Some(&reg_section(&values)))
+    }
+
+    /// Our `Software\Open Shen` section of a Wine .reg file, holding `values`.
+    fn reg_section(values: &[(&str, String)]) -> String {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut section = format!("[Software\\\\Open Shen] {stamp}\n");
         for (name, value) in values {
-            section.push_str(&format!("\"{name}\"=\"{}\"\n", reg_escape(&value)));
+            section.push_str(&format!("\"{name}\"=\"{}\"\n", reg_escape(value)));
         }
-        edit_user_reg(prefix, Some(&section))
+        section
     }
 
-    /// Drops our section from user.reg and appends `section` if given.
+    /// Drops our section from a Wine .reg file and appends `section` if given.
     // ponytail: edits the file directly; a running wineserver rewrites it on exit and drops this.
-    pub(super) fn edit_user_reg(prefix: &Path, section: Option<&str>) -> Result<(), Error> {
-        let file = prefix.join("user.reg");
-        let text = match std::fs::read_to_string(&file) {
+    pub(super) fn edit_reg(file: &Path, section: Option<&str>) -> Result<(), Error> {
+        let text = match std::fs::read_to_string(file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && section.is_none() => {
                 return Ok(());
             }
-            Err(e) => return Err(fs_error("read", &file)(e)),
+            Err(e) => return Err(fs_error("read", file)(e)),
         };
         if !text.starts_with("WINE REGISTRY") {
-            return Err(Error::NotWineRegistry(file));
+            return Err(Error::NotWineRegistry(file.to_path_buf()));
         }
         let mut out = String::with_capacity(text.len());
         let mut skipping = false;
@@ -176,7 +180,7 @@ mod imp {
         }
         let tmp = file.with_extension("reg.open-shen");
         std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, &file).map_err(fs_error("write", &file))
+        std::fs::rename(&tmp, file).map_err(fs_error("write", file))
     }
 }
 
@@ -212,7 +216,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"donn\x00e9es"#), "{text}");
-        imp::edit_user_reg(&prefix, None).unwrap();
+        imp::edit_reg(&prefix.join("user.reg"), None).unwrap();
         assert!(
             !std::fs::read_to_string(prefix.join("user.reg"))
                 .unwrap()
