@@ -5046,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "open-shen-install"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "rsa",
@@ -5063,7 +5063,7 @@ dependencies = [
 
 [[package]]
 name = "open-shen-installer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
