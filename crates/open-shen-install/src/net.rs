@@ -115,18 +115,41 @@ impl Manifest {
     }
 }
 
-pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest, Error> {
-    let url = format!("{}{}", base.trim_end_matches('/'), stream.path(true));
+/// Sends a GET; a 4xx or 5xx becomes `Error::Status` with the start of its body.
+fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, Error> {
     let mut resp = AGENT
-        .get(&url)
+        .get(url)
         .config()
-        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .timeout_global(timeout)
         .build()
         .call()
         .map_err(|source| Error::Request {
-            url: url.clone(),
+            url: url.to_owned(),
             source,
         })?;
+    let status = resp.status().as_u16();
+    if status < 400 {
+        return Ok(resp);
+    }
+
+    let mut body = Vec::new();
+    let _ = resp
+        .body_mut()
+        .as_reader()
+        .take(1024)
+        .read_to_end(&mut body);
+    let reason = String::from_utf8_lossy(&body).trim().to_owned();
+    Err(Error::Status {
+        url: url.to_owned(),
+        status,
+        reason: Some(reason).filter(|r| !r.is_empty()),
+    })
+}
+
+pub fn fetch_manifest(base: &str, stream: Stream) -> Result<Manifest, Error> {
+    let url = format!("{}{}", base.trim_end_matches('/'), stream.path(true));
+    let mut resp = get(&url, Some(Duration::from_secs(10)))?;
     let manifest: Manifest = resp.body_mut().read_json().map_err(|source| Error::Parse {
         url: url.clone(),
         source,
@@ -191,10 +214,7 @@ pub fn download(
     dest: &Path,
     mut progress: impl FnMut(u64, Option<u64>) -> ControlFlow<()>,
 ) -> Result<String, Error> {
-    let mut resp = AGENT.get(&dl.url).call().map_err(|source| Error::Request {
-        url: dl.url.clone(),
-        source,
-    })?;
+    let mut resp = get(&dl.url, None)?;
     let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
     let part = part_path(dest);
     let legacy = dest.with_extension("part");
@@ -285,12 +305,19 @@ mod tests {
 
     /// Serves `body` to one request on a free local port and returns its URL.
     fn serve(body: Vec<u8>) -> String {
+        serve_status("200 OK", body)
+    }
+
+    fn serve_status(status: &'static str, body: Vec<u8>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.read(&mut [0u8; 4096]);
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
         });
@@ -301,6 +328,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("osi-net-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn an_error_status_carries_its_body() {
+        let url = serve_status("404 Not Found", b"No release yet.\n".to_vec());
+        let err = fetch_manifest(&url, Stream::Resources).unwrap_err();
+        assert!(matches!(err, Error::Status { status: 404, .. }), "{err:?}");
+        assert!(
+            err.to_string().ends_with(" answered 404: No release yet."),
+            "{err}"
+        );
+
+        let dl = Download {
+            url: serve_status("503 Service Unavailable", Vec::new()),
+            expect: None,
+        };
+        let err = download(&dl, &scratch("status").join("x"), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(err.unwrap_err().to_string().ends_with(" answered 503"));
     }
 
     #[test]
