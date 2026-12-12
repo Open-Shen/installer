@@ -139,6 +139,16 @@ pub fn flatpak_app_for(game_dir: &Path) -> Option<String> {
         .or_else(|| flatpak_app(game_dir))
 }
 
+/// Does `id` look like a reverse-DNS Flatpak id, safe to hand to `flatpak` as an argument?
+pub fn is_flatpak_id(id: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+    };
+    id.split('.').count() >= 3 && id.split('.').all(part) && !id.starts_with('-')
+}
+
 /// `~/.var/app/<id>/...` -> `id`.
 fn flatpak_app(path: &Path) -> Option<String> {
     flatpak_app_in(path, &paths::home().join(".var/app"))
@@ -658,6 +668,22 @@ mod region_tests {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flatpak_ids_are_reverse_dns() {
+        for ok in [
+            "app.twintaillauncher.ttl",
+            "com.valvesoftware.Steam",
+            "a.b.c-d_e",
+        ] {
+            assert!(is_flatpak_id(ok), "{ok}");
+        }
+        for bad in [
+            "", "a", "a.b", "a..b", ".a.b", "a.b.", "-a.b.c", "a.b.c d", "a.b/c", "..", "a.b.c:d",
+        ] {
+            assert!(!is_flatpak_id(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn flatpak_app_is_the_folder_under_var_app() {
