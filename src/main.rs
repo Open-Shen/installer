@@ -5,7 +5,7 @@ mod redact;
 mod system;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
@@ -232,11 +232,12 @@ fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Patch(args) => report_to(&args, |args| {
-            let [game, client, install_dir, prior, server @ ..] = args else {
+            let [game, client, install_dir, prior, panel, server @ ..] = args else {
                 bail!("bad __patch arguments")
             };
             let server = install::ServerKey::from_args(server)?;
             let prior = (prior != "-").then_some(prior.as_str());
+            let panel = (panel != "-").then(|| Path::new(panel));
             server.apply(install_dir.as_ref(), None, &print_event)?;
             astrolabe::patch_game(
                 game.as_ref(),
@@ -245,6 +246,7 @@ fn run(command: Command) -> Result<()> {
                 prior,
                 &print_note,
             )?;
+            install::apply_gm(game.as_ref(), panel, &print_event);
             Ok(())
         }),
         Command::Restore(args) => report_to(&args, |args| {
@@ -254,6 +256,7 @@ fn run(command: Command) -> Result<()> {
             let server = install::ServerKey::from_args(server)?;
             let sha = (sha != "-").then_some(sha.as_str());
             server.apply(install_dir.as_ref(), None, &print_event)?;
+            install::apply_gm(game.as_ref(), None, &print_event);
             astrolabe::restore_game(game.as_ref(), install_dir.as_ref(), sha, &print_note)?;
             Ok(())
         }),

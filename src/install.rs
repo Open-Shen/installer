@@ -7,7 +7,7 @@ use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, FlatpakGrant, State};
-use open_shen_install::{detect, keys, paths};
+use open_shen_install::{detect, gm, keys, paths};
 
 use crate::system;
 
@@ -113,6 +113,9 @@ fn plan(c: &Config) -> Vec<Step> {
     if c.patch_game {
         steps.push(Step::Download(Stream::Client(c.edition)));
     }
+    if c.patch_game && c.gm_panel {
+        steps.push(Step::Download(Stream::Gm));
+    }
     // Last, so no other step can fail between a new exe and the one that trusts its hash.
     if c.install_server {
         steps.push(Step::Download(Stream::Bin));
@@ -137,6 +140,10 @@ fn plan(c: &Config) -> Vec<Step> {
 
 fn client_staging(install_dir: &Path) -> PathBuf {
     install_dir.join("open-shen-client.dll")
+}
+
+fn gm_staging(install_dir: &Path) -> PathBuf {
+    install_dir.join("open-shen-gm.dll")
 }
 
 /// Fills in what the user left to us: the game folder and, on Linux, its Wine prefix.
@@ -246,7 +253,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             count: steps.len(),
             label: step.label(),
         });
-        run_step(
+        let result = run_step(
             step,
             &config,
             prior.as_ref(),
@@ -254,8 +261,14 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             &mut flatpaks,
             &mut client_sha,
             report,
-        )
-        .with_context(|| format!("{} failed", step.label()))?;
+        );
+        if let (Err(e), Step::Download(Stream::Gm)) = (&result, step) {
+            // Gone, so the patch step leaves the game's panel alone.
+            let _ = paths::remove_file_quiet(&gm_staging(&config.install_dir));
+            warn(report, format!("Couldn't download the GM panel: {e:#}"));
+            continue;
+        }
+        result.with_context(|| format!("{} failed", step.label()))?;
         report(Event::Fraction(1.0));
     }
     Ok(())
@@ -320,6 +333,7 @@ fn run_step(
                 Stream::Compass => paths::compass_exe(&c.install_dir),
                 Stream::Resources => c.user_dir.join("resources.zip"),
                 Stream::Client(_) => client_staging(&c.install_dir),
+                Stream::Gm => gm_staging(&c.install_dir),
             };
             let custom = c
                 .resources_url
@@ -381,6 +395,7 @@ fn run_step(
                 .as_deref()
                 .expect("resolve() requires a game folder to patch");
             let staged = client_staging(&c.install_dir);
+            let panel = c.gm_panel.then(|| gm_staging(&c.install_dir));
             if writes_server(c) {
                 // Only a moved Wine prefix gets here with a drop, and Wine never needs UAC.
                 let old_prefix = prior.and_then(|p| p.wine_prefix.as_deref());
@@ -390,6 +405,7 @@ fn run_step(
             let new_sha = patch_game_elevating(
                 game,
                 &staged,
+                panel.as_deref(),
                 &c.install_dir,
                 client_sha.as_deref(),
                 &server,
@@ -405,6 +421,7 @@ fn run_step(
             )?;
             // Here rather than in the elevated step, which only touches the game and HKLM.
             astrolabe::back_up(game, &c.install_dir)?;
+            paths::remove_file_quiet(&gm_staging(&c.install_dir))?;
             Ok(paths::remove_file_quiet(&staged)?)
         }
         Step::TrustServer => {
@@ -693,9 +710,33 @@ fn needs_elevation(dir: &Path) -> bool {
             .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
+/// Places the GM panel when given one, else takes ours out; failures only warn.
+pub fn apply_gm(game: &Path, panel: Option<&Path>, report: Report) {
+    match panel {
+        // The download failed and said so, so we leave whatever panel is there.
+        Some(panel) if !panel.exists() => {}
+        Some(panel) => match gm::place(game, panel) {
+            Ok(()) => log(
+                report,
+                format!(
+                    "Installed the GM panel as {}",
+                    game.join(gm::ENTRY).display()
+                ),
+            ),
+            Err(e) => warn(report, format!("Couldn't install the GM panel: {e}")),
+        },
+        None => {
+            if let Err(e) = gm::remove(game) {
+                warn(report, format!("Couldn't remove the GM panel: {e}"));
+            }
+        }
+    }
+}
+
 fn patch_game_elevating(
     game: &Path,
     client: &Path,
+    panel: Option<&Path>,
     install_dir: &Path,
     prior: Option<&str>,
     server: &ServerKey,
@@ -710,13 +751,9 @@ fn patch_game_elevating(
         // Key first, so a failure here leaves the game unpatched and the state still true.
         server.apply(install_dir, wine_prefix, report)?;
         let note = |note: Note| report(note.into());
-        return Ok(astrolabe::patch_game(
-            game,
-            client,
-            install_dir,
-            prior,
-            &note,
-        )?);
+        let sha = astrolabe::patch_game(game, client, install_dir, prior, &note)?;
+        apply_gm(game, panel, report);
+        return Ok(sha);
     }
     log(
         report,
@@ -727,6 +764,7 @@ fn patch_game_elevating(
         client.display().to_string(),
         install_dir.display().to_string(),
         prior.unwrap_or("-").to_string(),
+        panel.map_or("-".into(), |p| p.display().to_string()),
     ]
     .to_vec();
     args.extend(server.to_args());
@@ -749,6 +787,7 @@ fn restore_game_elevating(
     {
         // Dropped first, so a failed restore doesn't leave the values behind.
         server.apply(install_dir, wine_prefix, report)?;
+        apply_gm(game, None, report);
         let note = |note: Note| report(note.into());
         return Ok(astrolabe::restore_game(
             game,
@@ -1182,6 +1221,7 @@ mod tests {
         let patched = patch_game_elevating(
             &game,
             &client,
+            None,
             &install,
             None,
             &server,

@@ -82,6 +82,7 @@ pub struct Versions {
     pub client: String,
     pub compass: String,
     pub resources: String,
+    pub gm: String,
 }
 
 impl Default for Versions {
@@ -91,6 +92,7 @@ impl Default for Versions {
             client: LATEST.into(),
             compass: LATEST.into(),
             resources: LATEST.into(),
+            gm: LATEST.into(),
         }
     }
 }
@@ -106,6 +108,8 @@ pub struct Config {
     pub user_dir: PathBuf,
     pub patch_game: bool,
     pub edition: Edition,
+    /// Should the GM panel be chainloaded by the patch?
+    pub gm_panel: bool,
     pub install_server: bool,
     /// None = Open Shen Resources from autopatch.
     pub resources_url: Option<String>,
@@ -131,6 +135,7 @@ impl Default for Config {
             user_dir: paths::default_user_dir(),
             patch_game: true,
             edition: Edition::Offline,
+            gm_panel: true,
             install_server: true,
             resources_url: None,
             install_launcher: paths::compass_platform().is_some(),
@@ -151,6 +156,7 @@ pub enum Opt {
     PatchGame,
     Edition,
     EditionOffline,
+    GmPanel,
     InstallServer,
     Resources,
     InstallLauncher,
@@ -184,7 +190,7 @@ impl Config {
             Opt::InstallLauncher if paths::compass_platform().is_none() => {
                 Some("YS Compass has no build for this platform")
             }
-            Opt::Edition if !self.patch_game => Some(REQ_PATCH),
+            Opt::Edition | Opt::GmPanel if !self.patch_game => Some(REQ_PATCH),
             Opt::EditionOffline if self.preset == Preset::ClientOnly => Some(REQ_SERVER),
             Opt::EditionOffline if !self.patch_game => Some(REQ_PATCH),
             Opt::EditionOffline if !self.install_server => Some(REQ_SERVER),
@@ -210,6 +216,9 @@ impl Config {
         }
         if self.locked(Opt::EditionOffline).is_some() && self.edition == Edition::Offline {
             self.edition = Edition::Patch;
+        }
+        if self.locked(Opt::GmPanel).is_some() {
+            self.gm_panel = false;
         }
         if self.locked(Opt::Shortcut).is_some() {
             self.shortcut = false;

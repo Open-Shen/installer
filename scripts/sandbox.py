@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BOX = ROOT / "target" / "sandbox"
 VERSIONS = ["0.2.0", "0.1.0"]
 # Big enough that progress is visible at the throttled rate.
-SIZES = {"bin": 3 << 20, "client": 1 << 20, "compass": 2 << 20, "resources": 8 << 20}
+SIZES = {"bin": 3 << 20, "client": 1 << 20, "compass": 2 << 20, "resources": 8 << 20, "gm": 1 << 20}
 
 
 def platform():
@@ -31,6 +31,7 @@ def build_server(srv: Path):
         "client": ("client", "manifest/client"),
         "compass": (f"compass/{compass_p}", f"manifest/compass/{compass_p}"),
         "resources": ("resources", "manifest/resources"),
+        "gm": ("gm", "manifest/gm"),
     }
     for name, (dl, manifest) in streams.items():
         releases = []
