@@ -122,10 +122,14 @@ that prefix keeps the registry in memory and writes it back when it exits, which
 close the game and its launcher before installing.
 
 A game run by a Flatpak launcher (Twintail, An Anime Game Launcher, Steam) cannot see the default
-`install_dir` and `user_dir`, so the offline edition cannot start the server. When the detected
-launcher is a Flatpak, the install runs `flatpak override --user --filesystem=<install_dir>
---filesystem=<user_dir> <app id>` for it, and the launcher needs a restart afterwards. If `flatpak`
-is missing or refuses, the install warns and prints the exact command to run by hand.
+`install_dir` and `user_dir`, so the offline edition cannot start the server. For every Flatpak
+launcher that holds the game folder, the install runs `flatpak override --user
+--filesystem=<install_dir> --filesystem=<user_dir> <app id>`. The override persists until you
+uninstall, which takes it back with `--nofilesystem`, and the launcher needs a restart for either
+change. Flatpak Steam's id is `com.valvesoftware.Steam` (untested). If `flatpak` is missing or
+refuses, the install warns and, where a command would help, prints it to run by hand. A folder
+name with a `:` in it, or one under `/usr`, `/etc` or `/app`, cannot be granted at all: choose
+another folder.
 
 Game detection checks, in order. Windows: HoYoPlay registry keys (global, CN, Bilibili), the
 legacy launcher's uninstall key and `config.ini`, Epic manifests, the game's own Unity log, then
