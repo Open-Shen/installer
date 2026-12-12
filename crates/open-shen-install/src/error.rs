@@ -19,6 +19,15 @@ pub enum Error {
         #[source]
         source: ureq::Error,
     },
+    #[error(
+        "{url} answered {status}{}",
+        reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default()
+    )]
+    Status {
+        url: String,
+        status: u16,
+        reason: Option<String>,
+    },
     #[error("parse {url}")]
     Parse {
         url: String,
