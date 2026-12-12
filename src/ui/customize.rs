@@ -48,6 +48,7 @@ pub struct CustomizeView {
     client_version: VersionSelect,
     compass_version: VersionSelect,
     resources_version: VersionSelect,
+    gm_version: VersionSelect,
     /// Client versions per edition, filled in as manifests arrive.
     client_versions: [Vec<SharedString>; 2],
     problems: Vec<String>,
@@ -108,6 +109,7 @@ impl CustomizeView {
             client_version: select(&v.client, window, cx),
             compass_version: select(&v.compass, window, cx),
             resources_version: select(&v.resources, window, cx),
+            gm_version: select(&v.gm, window, cx),
             client_versions: [vec![LATEST_LABEL.into()], vec![LATEST_LABEL.into()]],
             config,
             problems: Vec::new(),
@@ -120,6 +122,7 @@ impl CustomizeView {
             Stream::Client(Edition::Patch),
             Stream::Compass,
             Stream::Resources,
+            Stream::Gm,
         ];
         for stream in streams {
             let base = this.config.autopatch_url.clone();
@@ -151,6 +154,7 @@ impl CustomizeView {
             Stream::Bin => &self.bin_version,
             Stream::Compass => &self.compass_version,
             Stream::Resources => &self.resources_version,
+            Stream::Gm => &self.gm_version,
             Stream::Client(edition) => {
                 self.client_versions[edition_index(edition)] = items.clone();
                 if edition != self.config.edition {
@@ -276,6 +280,7 @@ impl CustomizeView {
         c.versions.client = Self::version_of(&self.client_version, cx);
         c.versions.compass = Self::version_of(&self.compass_version, cx);
         c.versions.resources = Self::version_of(&self.resources_version, cx);
+        c.versions.gm = Self::version_of(&self.gm_version, cx);
         c.normalized()
     }
 
@@ -387,6 +392,7 @@ impl CustomizeView {
                         let next = *next;
                         this.set(window, cx, |c| match opt {
                             Opt::PatchGame => c.patch_game = next,
+                            Opt::GmPanel => c.gm_panel = next,
                             Opt::InstallServer => c.install_server = next,
                             Opt::InstallLauncher => c.install_launcher = next,
                             Opt::CopyInstaller => c.copy_installer = next,
@@ -629,6 +635,20 @@ impl CustomizeView {
                 "Client version",
                 &self.client_version,
                 !c.patch_game,
+            ))
+            .child(self.check(
+                "gm-panel",
+                "Install the GM panel",
+                "An in-game panel for server commands",
+                Opt::GmPanel,
+                c.gm_panel,
+                cx,
+            ))
+            .child(self.version_field(
+                "gm-version",
+                "GM panel version",
+                &self.gm_version,
+                !(c.patch_game && c.gm_panel),
             ));
             parts.push(game.into_any_element());
         }

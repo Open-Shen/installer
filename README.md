@@ -43,6 +43,7 @@ install_dir = "D:/Games/open-shen"
 user_dir = "D:/Games/open-shen-data"
 patch_game = true
 edition = "offline"           # offline | patch
+gm_panel = true               # the in-game GM panel; needs patch_game
 install_server = true
 resources_url = "https://…"   # default: Open Shen Resources from autopatch
 install_launcher = true       # false on linux-arm64, which has no YS Compass build
@@ -59,6 +60,7 @@ bin = "latest"
 client = "latest"
 compass = "latest"
 resources = "latest"
+gm = "latest"
 ```
 
 Rules: `offline` needs the server, game patching and registry keys, and is never used by the
@@ -85,6 +87,7 @@ prefix on Linux. The CLI never starts it, and the sandbox only logs what it woul
 | Resources | `user_dir/resources.zip`, plus an empty `.open-shen-data` marker | same |
 | Server keys | `user_dir/server/resources/keys/`: `server.der` and `password.der`, fresh RSA-2048 keys made on the first install, and the bundled `client/2.der` to `5.der`; a key already there is never replaced, but a `.der` left empty or cut off is written again; a client key counts by the number in its name, so `03.der` is key 3, and a file in `client/` the server would refuse gets a warning, not deleted | same, readable by their owner only |
 | Client | `<game>/<GenshinImpact_Data or YuanShen_Data>/Plugins/Astrolabe.dll`; the original is copied to `<game>/AstrolabeOrig.dll`, where the client loads it, and to `install_dir/AstrolabeOrig.dll` | same, inside the Wine prefix |
+| GM panel | `<game>/mods/open-shen-gm.dll`, listed in `chainload` in `<game>/config.toml`; other keys and comments there are kept | same |
 | Install locations | `HKCU\Software\Open Shen`: `InstallDir`, `UserDir`, `GameDir`, `Version` | `$XDG_CONFIG_HOME/open-shen/install.toml`, and the same keys in the game prefix's `user.reg` as `Z:\` paths |
 | Trusted server, offline edition only | `HKLM\Software\Open Shen` (64-bit view): `ServerPath`, `ServerSha256`, `UserDir` | the same values in the game prefix's `system.reg`, paths as `Z:\` paths |
 | Installed apps | `HKCU\…\Uninstall\Open Shen` | not offered |
@@ -98,6 +101,9 @@ delete server data" (`purge_user_data`) deletes `user_dir` with everything in it
 holds `.open-shen-data` or is the default folder. Without it the server keys stay with the rest of
 `user_dir`. A repair that stops patching
 the game, or points at a different game folder, first restores the game it patched before.
+Restoring the game, and a repair with `gm_panel = false`, also take out the GM panel and its
+`chainload` entry. The panel has its own path, so YS Compass's GM toggle (`mods/gm_overlay.dll`)
+never touches it, and Compass skips its own panel while this one is in the game.
 
 The offline client starts the server itself, unelevated, as the desktop user. Before starting it,
 the client checks the server exe against the HKLM values. This is an integrity check, not a

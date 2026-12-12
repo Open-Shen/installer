@@ -36,11 +36,13 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 /// Copies through a temp file renamed over `dst`, so a link at `dst` is replaced, not followed.
-fn copy_atomic(src: &Path, dst: &Path) -> Result<(), Error> {
+pub(crate) fn copy_atomic(src: &Path, dst: &Path) -> Result<(), Error> {
     let mut tmp = dst.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
+        // A link left at the temp path goes, rather than having the copy follow it.
+        paths::remove_file_quiet(&tmp)?;
         std::fs::copy(src, &tmp).map_err(fs_error("copy to", &tmp))?;
         // Copying keeps Windows' read-only flag, which would then block the next repair.
         #[cfg(windows)]
@@ -74,16 +76,20 @@ fn move_file(src: &Path, dst: &Path) -> Result<(), Error> {
 
 /// Refuses a Plugins or data folder that links out, say into a second install.
 fn refuse_outside_game(game: &Path, astro: &Path) -> Result<(), Error> {
-    let plugins = astro.parent().expect("Astrolabe.dll sits in Plugins");
-    let real = match plugins.canonicalize() {
+    refuse_link_out(game, astro.parent().expect("Astrolabe.dll sits in Plugins"))
+}
+
+/// Refuses a folder in the game that resolves outside it.
+pub(crate) fn refuse_link_out(game: &Path, dir: &Path) -> Result<(), Error> {
+    let real = match dir.canonicalize() {
         Ok(real) => real,
         // Nothing to follow, and writing into it fails on its own.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(fs_error("resolve", plugins)(e)),
+        Err(e) => return Err(fs_error("resolve", dir)(e)),
     };
     let game = game.canonicalize().map_err(fs_error("resolve", game))?;
     if !real.starts_with(&game) {
-        return Err(Error::OutsideGame(plugins.to_path_buf()));
+        return Err(Error::OutsideGame(dir.to_path_buf()));
     }
 
     Ok(())

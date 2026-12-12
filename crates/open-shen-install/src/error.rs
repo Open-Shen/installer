@@ -63,6 +63,14 @@ pub enum Error {
         .0.display()
     )]
     OutsideGame(PathBuf),
+    #[error("parse {}", path.display())]
+    PatchConfig {
+        path: PathBuf,
+        #[source]
+        source: toml_edit::TomlError,
+    },
+    #[error("{}: `chainload` isn't a list of paths", .0.display())]
+    ChainloadNotAList(PathBuf),
     #[cfg(not(windows))]
     #[error("{} is not a Wine registry file", .0.display())]
     NotWineRegistry(PathBuf),

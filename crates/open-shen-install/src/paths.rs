@@ -36,6 +36,7 @@ pub fn is_ours(name: &str) -> bool {
             astrolabe::ORIGINAL,
             astrolabe::LEGACY_ORIGINAL,
             "open-shen-client.dll",
+            "open-shen-gm.dll",
             "installer-state.toml",
         ]
         .contains(&name)

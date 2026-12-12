@@ -23,6 +23,7 @@ What the Open Shen installer needs from `https://autopatch.openshen.net`. Everyt
 | 2 | `/client/{version}?edition={edition}` | `open-shen-client`, a Windows DLL (the game runs under Wine on Linux too) | `Astrolabe.dll` in `<game>/(GenshinImpact_Data\|YuanShen_Data)/Plugins/` |
 | 3 | `/compass/{platform}/{version}` | `ys-compass`, the launcher executable | `ys-compass.exe` / `ys-compass` in the install dir |
 | 4 | `/resources/{version}` | Server data as a `.zip` | `resources.zip` in the user data dir |
+| 5 | `/gm/{version}` | `gm_overlay.dll`, the GM panel, a Windows DLL | `mods/open-shen-gm.dll` in the game folder |
 
 Allowed values:
 
@@ -45,6 +46,7 @@ picker and to verify the file it downloaded.
 | `/manifest/client?edition={edition}` | `/client/*?edition={edition}` |
 | `/manifest/compass/{platform}` | `/compass/{platform}/*` |
 | `/manifest/resources` | `/resources/*` |
+| `/manifest/gm` | `/gm/*` |
 
 ### Example
 

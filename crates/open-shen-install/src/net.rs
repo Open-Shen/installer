@@ -41,6 +41,7 @@ pub enum Stream {
     Client(Edition),
     Compass,
     Resources,
+    Gm,
 }
 
 impl Stream {
@@ -50,6 +51,7 @@ impl Stream {
             Stream::Client(_) => "client patch",
             Stream::Compass => "YS Compass",
             Stream::Resources => "server resources",
+            Stream::Gm => "GM panel",
         }
     }
 
@@ -66,6 +68,7 @@ impl Stream {
                 )
             }
             Stream::Resources => format!("{prefix}/resources{v}"),
+            Stream::Gm => format!("{prefix}/gm{v}"),
             Stream::Client(e) => format!("{prefix}/client{v}?edition={}", e.as_str()),
         }
     }
@@ -76,6 +79,7 @@ impl Stream {
             Stream::Client(_) => &config.versions.client,
             Stream::Compass => &config.versions.compass,
             Stream::Resources => &config.versions.resources,
+            Stream::Gm => &config.versions.gm,
         }
     }
 }
