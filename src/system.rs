@@ -1,6 +1,7 @@
+use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 
 pub fn make_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -37,6 +38,55 @@ pub fn quote_arg(arg: &str) -> String {
     out.push_str(&"\\".repeat(slashes * 2));
     out.push('"');
     out
+}
+
+/// The `flatpak override` that lets `app` see `dirs`.
+fn flatpak_override_args(app: &str, dirs: &[&Path]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["override", "--user"].map(Into::into).into();
+    for dir in dirs {
+        let mut arg = OsString::from("--filesystem=");
+        arg.push(dir);
+        args.push(arg);
+    }
+    args.push(app.into());
+    args
+}
+
+/// `args` as one line a user can paste into a shell.
+fn shell_line(program: &str, args: &[OsString]) -> String {
+    let mut line = program.to_string();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        let plain = arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.=-:+@%,".contains(c));
+        line.push(' ');
+        if plain {
+            line.push_str(&arg);
+        } else {
+            line.push_str(&format!("'{}'", arg.replace('\'', "'\\''")));
+        }
+    }
+    line
+}
+
+/// Lets a Flatpak launcher see `dirs`, which its sandbox hides by default.
+pub fn grant_flatpak_access(app: &str, dirs: &[&Path]) -> Result<()> {
+    let args = flatpak_override_args(app, dirs);
+    let manual = shell_line("flatpak", &args);
+    let out = std::process::Command::new("flatpak")
+        .args(&args)
+        .output()
+        .map_err(|e| anyhow!("couldn't run flatpak ({e}). Run this yourself: {manual}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "{} ({}). Run this yourself: {manual}",
+            stderr.trim(),
+            out.status
+        );
+    }
+    Ok(())
 }
 
 pub use imp::*;
@@ -307,6 +357,36 @@ mod tests {
         for (arg, quoted) in cases {
             assert_eq!(quote_arg(arg), quoted, "{arg}");
         }
+    }
+
+    #[test]
+    fn flatpak_override_is_one_filesystem_arg_per_folder() {
+        let args = flatpak_override_args(
+            "app.twintaillauncher.ttl",
+            &[
+                Path::new("/h/.local/share/Genshin Impact/open-shen"),
+                Path::new("/d"),
+            ],
+        );
+        assert_eq!(
+            args,
+            [
+                "override",
+                "--user",
+                "--filesystem=/h/.local/share/Genshin Impact/open-shen",
+                "--filesystem=/d",
+                "app.twintaillauncher.ttl",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_line_quotes_only_what_needs_it() {
+        let args = ["--filesystem=/a b/it's", "--user"].map(OsString::from);
+        assert_eq!(
+            shell_line("flatpak", &args),
+            r"flatpak '--filesystem=/a b/it'\''s' --user"
+        );
     }
 
     #[test]

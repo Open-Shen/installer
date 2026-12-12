@@ -121,6 +121,12 @@ On Linux the installer edits `user.reg` and `system.reg` directly. A `wineserver
 that prefix keeps the registry in memory and writes it back when it exits, which drops the edit:
 close the game and its launcher before installing.
 
+A game run by a Flatpak launcher (Twintail, An Anime Game Launcher, Steam) cannot see the default
+`install_dir` and `user_dir`, so the offline edition cannot start the server. When the detected
+launcher is a Flatpak, the install runs `flatpak override --user --filesystem=<install_dir>
+--filesystem=<user_dir> <app id>` for it, and the launcher needs a restart afterwards. If `flatpak`
+is missing or refuses, the install warns and prints the exact command to run by hand.
+
 Game detection checks, in order. Windows: HoYoPlay registry keys (global, CN, Bilibili), the
 legacy launcher's uninstall key and `config.ini`, Epic manifests, the game's own Unity log, then
 common folders on drives C: to Z:. Linux: Twintail Launcher's `storage.db`, An Anime Game

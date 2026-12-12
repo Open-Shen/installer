@@ -161,7 +161,8 @@ fn sandbox_guard(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>)> {
+/// The config with its blanks filled in, the game's Wine prefix, and its Flatpak launcher.
+pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>, Option<String>)> {
     config = config.normalized();
     if config.patch_game && config.game_dir.is_none() {
         config.game_dir = detect::find_game().map(|g| g.game_dir);
@@ -193,7 +194,12 @@ pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>)> {
              Set wine_prefix in the config or choose the patch edition."
         );
     }
-    Ok((config, prefix))
+    let flatpak_app = config
+        .game_dir
+        .as_deref()
+        .filter(|_| writes_server(&config))
+        .and_then(detect::flatpak_app_for);
+    Ok((config, prefix, flatpak_app))
 }
 
 /// Empty stays empty so problems() can still ask for a folder.
@@ -221,7 +227,7 @@ fn stale_game(prior: Option<&State>, config: &Config) -> Option<PathBuf> {
 }
 
 pub fn install(config: Config, report: Report) -> Result<()> {
-    let (config, wine_prefix) = resolve(config)?;
+    let (config, wine_prefix, flatpak_app) = resolve(config)?;
     let prior = state::read(&config.install_dir).or_else(state::find_installed);
     let mut steps = plan(&config);
     if stale_game(prior.as_ref(), &config).is_some() {
@@ -239,6 +245,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             &config,
             prior.as_ref(),
             wine_prefix.as_deref(),
+            flatpak_app.as_deref(),
             &mut client_sha,
             report,
         )
@@ -253,6 +260,7 @@ fn run_step(
     c: &Config,
     prior: Option<&State>,
     wine_prefix: Option<&Path>,
+    flatpak_app: Option<&str>,
     client_sha: &mut Option<String>,
     report: Report,
 ) -> Result<()> {
@@ -412,6 +420,15 @@ fn run_step(
                 );
             }
             locations::write(&locations(c), wine_prefix)?;
+            // The sandbox hides both folders from the game; a failed grant mustn't undo the install.
+            if let Some(app) = flatpak_app
+                && let Err(e) = system::grant_flatpak_access(app, &[&c.install_dir, &c.user_dir])
+            {
+                warn(
+                    report,
+                    format!("The game's Flatpak can't see the Open Shen folders: {e:#}"),
+                );
+            }
             Ok(())
         }
         Step::Programs => {
@@ -959,7 +976,7 @@ mod tests {
         let err = resolve(c.clone()).unwrap_err().to_string();
         assert!(err.contains("Wine prefix"), "{err}");
         assert!(!root.join("install").exists());
-        let (patch, _) = resolve(Config {
+        let (patch, ..) = resolve(Config {
             edition: Edition::Patch,
             ..c
         })
@@ -1163,6 +1180,7 @@ mod tests {
             &c,
             None,
             Some(&prefix),
+            None,
             &mut None,
             &quiet,
         )
@@ -1181,6 +1199,7 @@ mod tests {
             &other,
             None,
             Some(&prefix),
+            None,
             &mut None,
             &quiet,
         )
@@ -1229,7 +1248,16 @@ mod tests {
             wine_prefix: Some("/pfx".into()),
             ..State::default()
         };
-        run_step(Step::Finish, &c, Some(&prior), None, &mut None, &quiet).unwrap();
+        run_step(
+            Step::Finish,
+            &c,
+            Some(&prior),
+            None,
+            None,
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
         let saved = state::read(&root).unwrap();
         assert_eq!(saved.wine_prefix.as_deref(), Some(Path::new("/pfx")));
         std::fs::remove_dir_all(root).unwrap();

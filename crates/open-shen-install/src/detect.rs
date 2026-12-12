@@ -30,12 +30,15 @@ pub struct GameInstall {
     pub source: Source,
     /// Linux only: the WINEPREFIX that runs this game, when a launcher tells us.
     pub wine_prefix: Option<PathBuf>,
+    /// Linux only: the Flatpak app id of the launcher that runs this game, when it is one.
+    pub flatpak_app: Option<String>,
 }
 
 struct Candidate {
     game_dir: PathBuf,
     source: Source,
     wine_prefix: Option<PathBuf>,
+    flatpak_app: Option<String>,
 }
 
 /// The first valid game install, launchers before guessed folders.
@@ -55,7 +58,10 @@ fn dedupe(candidates: Vec<Candidate>) -> Vec<GameInstall> {
             .iter_mut()
             .find(|game| same_dir(&game.game_dir, &install.game_dir));
         match duplicate {
-            Some(game) => game.wine_prefix = game.wine_prefix.take().or(install.wine_prefix),
+            Some(game) => {
+                game.wine_prefix = game.wine_prefix.take().or(install.wine_prefix);
+                game.flatpak_app = game.flatpak_app.take().or(install.flatpak_app);
+            }
             None => found.push(install),
         }
     }
@@ -69,6 +75,7 @@ fn validate(candidate: Candidate) -> Option<GameInstall> {
         game_dir: candidate.game_dir,
         source: candidate.source,
         wine_prefix: candidate.wine_prefix,
+        flatpak_app: candidate.flatpak_app,
     })
 }
 
@@ -118,6 +125,29 @@ pub fn wine_prefix_for(game_dir: &Path) -> Option<PathBuf> {
         .filter(|c| same_dir(&c.game_dir, game_dir))
         .find_map(|c| c.wine_prefix);
     known.or_else(|| prefix_from_drive_c(game_dir))
+}
+
+/// The Flatpak app that runs `game_dir`: its launcher's, or the app whose data holds it.
+pub fn flatpak_app_for(game_dir: &Path) -> Option<String> {
+    if cfg!(windows) {
+        return None;
+    }
+    candidates()
+        .into_iter()
+        .filter(|c| same_dir(&c.game_dir, game_dir))
+        .find_map(|c| c.flatpak_app)
+        .or_else(|| flatpak_app(game_dir))
+}
+
+/// `~/.var/app/<id>/...` -> `id`.
+fn flatpak_app(path: &Path) -> Option<String> {
+    flatpak_app_in(path, &paths::home().join(".var/app"))
+}
+
+/// `<var_app>/<id>/...` -> `id`.
+fn flatpak_app_in(path: &Path, var_app: &Path) -> Option<String> {
+    let id = path.strip_prefix(var_app).ok()?.components().next()?;
+    Some(id.as_os_str().to_str()?.to_string())
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -176,6 +206,7 @@ fn candidates() -> Vec<Candidate> {
             game_dir,
             source,
             wine_prefix: None,
+            flatpak_app: None,
         }));
     }
 
@@ -376,6 +407,7 @@ mod linux {
                     game_dir: dir.into(),
                     source: Source::Twintail,
                     wine_prefix: prefix,
+                    flatpak_app: super::flatpak_app(db),
                 });
             }
         }
@@ -408,6 +440,7 @@ mod linux {
                         game_dir: path.into(),
                         source: Source::AnimeGameLauncher,
                         wine_prefix: prefix.clone(),
+                        flatpak_app: super::flatpak_app(&dir),
                     });
                 }
             }
@@ -439,6 +472,7 @@ mod linux {
                             game_dir,
                             source: Source::Steam,
                             wine_prefix: prefix.clone(),
+                            flatpak_app: super::flatpak_app(root),
                         });
                     }
                 }
@@ -626,6 +660,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flatpak_app_is_the_folder_under_var_app() {
+        let var_app = Path::new("/h/.var/app");
+        let app = |p: &str| flatpak_app_in(Path::new(p), var_app);
+        let ttl = Some("app.twintaillauncher.ttl".to_string());
+        assert_eq!(
+            app("/h/.var/app/app.twintaillauncher.ttl/data/twintaillauncher/storage.db"),
+            ttl
+        );
+        assert_eq!(app("/h/.var/app/app.twintaillauncher.ttl"), ttl);
+        assert_eq!(app("/h/.var/app"), None);
+        assert_eq!(app("/h/.var/application/x/y"), None);
+        assert_eq!(app("/h/.local/share/twintaillauncher/storage.db"), None);
+    }
+
+    #[test]
     fn parses_binary_shortcuts() {
         let mut b = vec![0x00];
         b.extend(b"shortcuts\0");
@@ -662,24 +711,26 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_folder_fills_in_the_wine_prefix() {
+    fn a_duplicate_folder_fills_in_the_wine_prefix_and_flatpak_app() {
         let root = std::env::temp_dir().join(format!("osi-dedupe-{}", std::process::id()));
         let game = root.join("game");
         std::fs::create_dir_all(game.join("GenshinImpact_Data")).unwrap();
         std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
-        let candidate = |source, wine_prefix| Candidate {
+        let candidate = |source, wine_prefix, flatpak_app: Option<&str>| Candidate {
             game_dir: game.clone(),
             source,
             wine_prefix,
+            flatpak_app: flatpak_app.map(String::from),
         };
 
         let found = dedupe(vec![
-            candidate(Source::Steam, None),
-            candidate(Source::Twintail, Some(root.join("pfx"))),
+            candidate(Source::Steam, None, None),
+            candidate(Source::Twintail, Some(root.join("pfx")), Some("app.x.y")),
         ]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].source, Source::Steam);
         assert_eq!(found[0].wine_prefix, Some(root.join("pfx")));
+        assert_eq!(found[0].flatpak_app.as_deref(), Some("app.x.y"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
