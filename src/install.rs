@@ -6,7 +6,7 @@ use open_shen_install::astrolabe::{self, Note};
 use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
-use open_shen_install::state::{self, State};
+use open_shen_install::state::{self, FlatpakGrant, State};
 use open_shen_install::{detect, keys, paths};
 
 use crate::system;
@@ -161,7 +161,8 @@ fn sandbox_guard(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>)> {
+/// The config with its blanks filled in, the game's Wine prefix, and its Flatpak launcher.
+pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>, Vec<String>)> {
     config = config.normalized();
     if config.patch_game && config.game_dir.is_none() {
         config.game_dir = detect::find_game().map(|g| g.game_dir);
@@ -193,7 +194,14 @@ pub fn resolve(mut config: Config) -> Result<(Config, Option<PathBuf>)> {
              Set wine_prefix in the config or choose the patch edition."
         );
     }
-    Ok((config, prefix))
+    let flatpak_apps = flatpak_targets(&config, detect::flatpak_apps_for);
+    Ok((config, prefix, flatpak_apps))
+}
+
+/// The Flatpak apps to grant the install folders to; only the offline edition's server needs it.
+fn flatpak_targets(c: &Config, lookup: impl Fn(&Path) -> Vec<String>) -> Vec<String> {
+    let game = c.game_dir.as_deref().filter(|_| writes_server(c));
+    game.map(lookup).unwrap_or_default()
 }
 
 /// Empty stays empty so problems() can still ask for a folder.
@@ -221,13 +229,17 @@ fn stale_game(prior: Option<&State>, config: &Config) -> Option<PathBuf> {
 }
 
 pub fn install(config: Config, report: Report) -> Result<()> {
-    let (config, wine_prefix) = resolve(config)?;
+    let (config, wine_prefix, flatpak_apps) = resolve(config)?;
     let prior = state::read(&config.install_dir).or_else(state::find_installed);
     let mut steps = plan(&config);
     if stale_game(prior.as_ref(), &config).is_some() {
         steps.insert(1, Step::RestorePrevious);
     }
     let mut client_sha = prior.as_ref().and_then(|p| p.client_sha256.clone());
+    let mut flatpaks = Flatpaks {
+        apps: flatpak_apps,
+        granted: Vec::new(),
+    };
     for (index, step) in steps.iter().copied().enumerate() {
         report(Event::Step {
             index,
@@ -239,6 +251,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             &config,
             prior.as_ref(),
             wine_prefix.as_deref(),
+            &mut flatpaks,
             &mut client_sha,
             report,
         )
@@ -248,11 +261,18 @@ pub fn install(config: Config, report: Report) -> Result<()> {
     Ok(())
 }
 
+/// The Flatpak apps holding the game, and those whose grant this install made.
+struct Flatpaks {
+    apps: Vec<String>,
+    granted: Vec<String>,
+}
+
 fn run_step(
     step: Step,
     c: &Config,
     prior: Option<&State>,
     wine_prefix: Option<&Path>,
+    flatpaks: &mut Flatpaks,
     client_sha: &mut Option<String>,
     report: Report,
 ) -> Result<()> {
@@ -377,7 +397,12 @@ fn run_step(
                 report,
             )?;
             *client_sha = Some(new_sha);
-            write_state(c, client_sha, wine_prefix)?;
+            write_state(
+                c,
+                client_sha,
+                wine_prefix,
+                flatpak_grant(prior, c, &flatpaks.granted),
+            )?;
             // Here rather than in the elevated step, which only touches the game and HKLM.
             astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
@@ -412,13 +437,39 @@ fn run_step(
                 );
             }
             locations::write(&locations(c), wine_prefix)?;
+            // The sandbox hides both folders from the game; a failed grant mustn't undo the install.
+            let granted = grant_flatpaks(c, &flatpaks.apps, report);
+            flatpaks.granted.extend(granted);
             Ok(())
         }
         Step::Programs => {
             system::add_to_programs(&paths::installer_exe(&c.install_dir), &c.install_dir)
         }
-        Step::Finish => write_state(c, client_sha, kept_prefix(prior, wine_prefix)),
+        Step::Finish => {
+            let prefix = kept_prefix(prior, wine_prefix);
+            write_state(
+                c,
+                client_sha,
+                prefix,
+                flatpak_grant(prior, c, &flatpaks.granted),
+            )
+        }
     }
+}
+
+/// Grants each app the install folders; a refusal warns, since it mustn't undo the install.
+fn grant_flatpaks(c: &Config, apps: &[String], report: Report) -> Vec<String> {
+    let mut granted = Vec::new();
+    for app in apps {
+        match system::grant_flatpak_access(app, &[&c.install_dir, &c.user_dir]) {
+            Ok(()) => granted.push(app.clone()),
+            Err(e) => warn(
+                report,
+                format!("{app} can't see the Open Shen folders: {e:#}"),
+            ),
+        }
+    }
+    granted
 }
 
 /// A run with no game to find a prefix from keeps the one the last install used.
@@ -426,7 +477,39 @@ fn kept_prefix<'a>(prior: Option<&'a State>, wine_prefix: Option<&'a Path>) -> O
     wine_prefix.or(prior.and_then(|p| p.wine_prefix.as_deref()))
 }
 
-fn write_state(c: &Config, client_sha: &Option<String>, wine_prefix: Option<&Path>) -> Result<()> {
+/// What the last install granted plus what this one did, so a reinstall forgets nothing.
+fn flatpak_grant(prior: Option<&State>, c: &Config, granted: &[String]) -> FlatpakGrant {
+    let mut grant = prior.map(|p| p.flatpak.clone()).unwrap_or_default();
+    for app in granted {
+        if !grant.apps.contains(app) {
+            grant.apps.push(app.clone());
+        }
+    }
+    let dirs = [&c.install_dir, &c.user_dir];
+    for dir in dirs.into_iter().filter(|_| !granted.is_empty()) {
+        if !grant.dirs.contains(dir) {
+            grant.dirs.push(dir.clone());
+        }
+    }
+    grant
+}
+
+/// Takes the grants back; a failure warns, since uninstall has the folders to delete.
+fn revoke_flatpaks(grant: &FlatpakGrant, report: Report) {
+    let dirs: Vec<&Path> = grant.dirs.iter().map(PathBuf::as_path).collect();
+    for app in &grant.apps {
+        if let Err(e) = system::revoke_flatpak_access(app, &dirs) {
+            warn(report, format!("Couldn't take back {app}'s access: {e:#}"));
+        }
+    }
+}
+
+fn write_state(
+    c: &Config,
+    client_sha: &Option<String>,
+    wine_prefix: Option<&Path>,
+    flatpak: FlatpakGrant,
+) -> Result<()> {
     let state = State {
         installer_version: env!("CARGO_PKG_VERSION").into(),
         config: Config {
@@ -435,6 +518,7 @@ fn write_state(c: &Config, client_sha: &Option<String>, wine_prefix: Option<&Pat
         },
         client_sha256: client_sha.clone().filter(|_| c.patch_game),
         wine_prefix: wine_prefix.map(Path::to_path_buf),
+        flatpak,
     };
     state::write(&state)?;
     Ok(())
@@ -740,6 +824,15 @@ pub fn uninstall(state: &State, purge_user_data: bool, report: Report) -> Result
             }),
         ));
     }
+    if !state.flatpak.apps.is_empty() {
+        steps.push((
+            "Revoking Flatpak access",
+            Box::new(|| {
+                revoke_flatpaks(&state.flatpak, report);
+                Ok(())
+            }),
+        ));
+    }
     steps.push(("Removing shortcuts", Box::new(system::remove_shortcut)));
     if purge_user_data {
         steps.push((
@@ -944,6 +1037,101 @@ mod tests {
         assert_eq!(stale_game(None, &moved), None);
     }
 
+    #[test]
+    fn only_the_offline_edition_grants_flatpak_access() {
+        use open_shen_install::config::Preset;
+        let lookup = |_: &Path| vec!["a.b.c".to_string()];
+        let offline = Config {
+            game_dir: Some("/game".into()),
+            ..Config::default()
+        };
+        assert_eq!(flatpak_targets(&offline, lookup), ["a.b.c"]);
+        let patch = Config {
+            edition: Edition::Patch,
+            ..offline.clone()
+        };
+        let no_registry = Config {
+            registry: false,
+            ..offline.clone()
+        };
+        let no_patching = Config {
+            patch_game: false,
+            ..offline.clone()
+        };
+        let client_only = Config::for_preset(Preset::ClientOnly);
+        let no_game = Config::default();
+        for c in [patch, no_registry, no_patching, client_only, no_game] {
+            assert!(flatpak_targets(&c, lookup).is_empty(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_state_keeps_every_flatpak_grant_it_ever_made() {
+        let c = Config {
+            install_dir: "/i".into(),
+            user_dir: "/u".into(),
+            ..Config::default()
+        };
+        let none = flatpak_grant(None, &c, &[]);
+        assert_eq!(none, FlatpakGrant::default());
+        let first = flatpak_grant(None, &c, &["a.b.c".into()]);
+        assert_eq!(first.apps, ["a.b.c"]);
+        assert_eq!(first.dirs, [Path::new("/i"), Path::new("/u")]);
+        let prior = State {
+            flatpak: first.clone(),
+            ..State::default()
+        };
+        // A run that grants nothing keeps the old grant, and the same grant twice isn't doubled.
+        assert_eq!(flatpak_grant(Some(&prior), &c, &[]), first);
+        assert_eq!(flatpak_grant(Some(&prior), &c, &["a.b.c".into()]), first);
+        let moved = Config {
+            install_dir: "/i2".into(),
+            ..c
+        };
+        let both = flatpak_grant(Some(&prior), &moved, &["x.y.z".into()]);
+        assert_eq!(both.apps, ["a.b.c", "x.y.z"]);
+        assert_eq!(both.dirs, ["/i", "/u", "/i2"].map(Path::new));
+    }
+
+    #[test]
+    fn a_failed_revoke_warns_and_uninstall_carries_on() {
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let report = |e: Event| {
+            if let Event::Warn(w) = e {
+                warnings.lock().unwrap().push(w);
+            }
+        };
+        let grant = FlatpakGrant {
+            apps: vec!["not an id".into(), "--user".into()],
+            dirs: vec!["/d".into()],
+        };
+        revoke_flatpaks(&grant, &report);
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("not an id"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_refused_flatpak_grant_warns_and_the_install_carries_on() {
+        let warnings = std::sync::Mutex::new(Vec::new());
+        let report = |e: Event| {
+            if let Event::Warn(w) = e {
+                warnings.lock().unwrap().push(w);
+            }
+        };
+        let c = Config {
+            install_dir: "/home/me/Games:2/open-shen".into(),
+            user_dir: "/home/me/data".into(),
+            ..Config::default()
+        };
+        let apps = ["a.b.c".to_string(), "no.such.app.openshen".to_string()];
+        let granted = grant_flatpaks(&c, &apps, &report);
+        assert!(granted.is_empty());
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("a.b.c") && warnings[0].contains("':'"));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn offline_without_a_prefix_stops_before_touching_files() {
@@ -959,7 +1147,7 @@ mod tests {
         let err = resolve(c.clone()).unwrap_err().to_string();
         assert!(err.contains("Wine prefix"), "{err}");
         assert!(!root.join("install").exists());
-        let (patch, _) = resolve(Config {
+        let (patch, ..) = resolve(Config {
             edition: Edition::Patch,
             ..c
         })
@@ -1163,6 +1351,10 @@ mod tests {
             &c,
             None,
             Some(&prefix),
+            &mut Flatpaks {
+                apps: Vec::new(),
+                granted: Vec::new(),
+            },
             &mut None,
             &quiet,
         )
@@ -1181,6 +1373,10 @@ mod tests {
             &other,
             None,
             Some(&prefix),
+            &mut Flatpaks {
+                apps: Vec::new(),
+                granted: Vec::new(),
+            },
             &mut None,
             &quiet,
         )
@@ -1229,7 +1425,20 @@ mod tests {
             wine_prefix: Some("/pfx".into()),
             ..State::default()
         };
-        run_step(Step::Finish, &c, Some(&prior), None, &mut None, &quiet).unwrap();
+        let mut flatpaks = Flatpaks {
+            apps: Vec::new(),
+            granted: Vec::new(),
+        };
+        run_step(
+            Step::Finish,
+            &c,
+            Some(&prior),
+            None,
+            &mut flatpaks,
+            &mut None,
+            &quiet,
+        )
+        .unwrap();
         let saved = state::read(&root).unwrap();
         assert_eq!(saved.wine_prefix.as_deref(), Some(Path::new("/pfx")));
         std::fs::remove_dir_all(root).unwrap();

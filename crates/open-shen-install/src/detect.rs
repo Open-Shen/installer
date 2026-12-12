@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::paths;
 
@@ -36,6 +36,7 @@ struct Candidate {
     game_dir: PathBuf,
     source: Source,
     wine_prefix: Option<PathBuf>,
+    flatpak_app: Option<String>,
 }
 
 /// The first valid game install, launchers before guessed folders.
@@ -120,6 +121,69 @@ pub fn wine_prefix_for(game_dir: &Path) -> Option<PathBuf> {
     known.or_else(|| prefix_from_drive_c(game_dir))
 }
 
+/// The Flatpak apps that may run `game_dir`: each launcher listing it, or holding it in its data.
+pub fn flatpak_apps_for(game_dir: &Path) -> Vec<String> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    flatpak_apps_among(candidates(), game_dir, flatpak_app(game_dir))
+}
+
+/// Does `id` look like a reverse-DNS Flatpak id, safe to hand to `flatpak` as an argument?
+pub fn is_flatpak_id(id: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+    };
+    id.split('.').count() >= 3 && id.split('.').all(part) && !id.starts_with('-')
+}
+
+/// `~/.var/app/<id>/...` -> `id`.
+fn flatpak_app(path: &Path) -> Option<String> {
+    flatpak_app_of(path, &paths::home())
+}
+
+/// `<home>/.var/app/<id>/...` -> `id`, and nothing when `home` is unset.
+fn flatpak_app_of(path: &Path, home: &Path) -> Option<String> {
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    flatpak_app_in(path, &home.join(".var/app"))
+}
+
+/// `<var_app>/<id>/...` -> `id`, through symlinks like Silverblue's `/home` -> `/var/home`.
+fn flatpak_app_in(path: &Path, var_app: &Path) -> Option<String> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (path, var_app) = (real(path), real(var_app));
+    let rest = path.strip_prefix(var_app).ok()?;
+    // A '..' survives only when canonicalize failed, and it could climb out of the app's folder.
+    if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let id = rest.components().next()?.as_os_str().to_str()?;
+    is_flatpak_id(id).then(|| id.to_string())
+}
+
+/// Every app in `candidates` that lists `game_dir`, plus `own`, each once.
+fn flatpak_apps_among(
+    candidates: Vec<Candidate>,
+    game_dir: &Path,
+    own: Option<String>,
+) -> Vec<String> {
+    let listed = candidates
+        .into_iter()
+        .filter(|c| same_dir(&c.game_dir, game_dir))
+        .filter_map(|c| c.flatpak_app);
+    let mut apps: Vec<String> = Vec::new();
+    for app in listed.chain(own) {
+        if !apps.contains(&app) {
+            apps.push(app);
+        }
+    }
+    apps
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -176,6 +240,7 @@ fn candidates() -> Vec<Candidate> {
             game_dir,
             source,
             wine_prefix: None,
+            flatpak_app: None,
         }));
     }
 
@@ -376,6 +441,7 @@ mod linux {
                     game_dir: dir.into(),
                     source: Source::Twintail,
                     wine_prefix: prefix,
+                    flatpak_app: super::flatpak_app(db),
                 });
             }
         }
@@ -408,6 +474,7 @@ mod linux {
                         game_dir: path.into(),
                         source: Source::AnimeGameLauncher,
                         wine_prefix: prefix.clone(),
+                        flatpak_app: super::flatpak_app(&dir),
                     });
                 }
             }
@@ -439,6 +506,7 @@ mod linux {
                             game_dir,
                             source: Source::Steam,
                             wine_prefix: prefix.clone(),
+                            flatpak_app: super::flatpak_app(root),
                         });
                     }
                 }
@@ -626,6 +694,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flatpak_ids_are_reverse_dns() {
+        for ok in [
+            "app.twintaillauncher.ttl",
+            "com.valvesoftware.Steam",
+            "a.b.c-d_e",
+        ] {
+            assert!(is_flatpak_id(ok), "{ok}");
+        }
+        for bad in [
+            "", "a", "a.b", "a..b", ".a.b", "a.b.", "-a.b.c", "a.b.c d", "a.b/c", "..", "a.b.c:d",
+        ] {
+            assert!(!is_flatpak_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn flatpak_app_is_the_folder_under_var_app() {
+        let var_app = Path::new("/h/.var/app");
+        let app = |p: &str| flatpak_app_in(Path::new(p), var_app);
+        let ttl = Some("app.twintaillauncher.ttl".to_string());
+        assert_eq!(
+            app("/h/.var/app/app.twintaillauncher.ttl/data/twintaillauncher/storage.db"),
+            ttl
+        );
+        assert_eq!(app("/h/.var/app/app.twintaillauncher.ttl"), ttl);
+        assert_eq!(app("/h/.var/app"), None);
+        assert_eq!(app("/h/.var/application/x/y"), None);
+        assert_eq!(app("/h/.local/share/twintaillauncher/storage.db"), None);
+    }
+
+    #[test]
+    fn flatpak_app_rejects_what_isnt_an_app_folder() {
+        let var_app = Path::new("/h/.var/app");
+        let app = |p: &str| flatpak_app_in(Path::new(p), var_app);
+        assert_eq!(app("/h/.var/app/../x/y"), None);
+        assert_eq!(app("/h/.var/app/a.b.c/../../../etc"), None);
+        assert_eq!(app("/h/.var/app/notanid/x"), None);
+        assert_eq!(app("/h/.var/app/a.b/x"), None);
+        assert_eq!(app("/h/.var/app/--user.x.y/x"), None);
+    }
+
+    #[test]
+    fn flatpak_app_needs_a_home() {
+        let game = Path::new(".var/app/a.b.c/data/game");
+        assert_eq!(flatpak_app_of(game, Path::new("")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flatpak_app_follows_a_symlinked_home() {
+        let root = std::env::temp_dir().join(format!("osi-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let real = root.join("var-home");
+        let game = real.join(".var/app/a.b.c/data/game");
+        std::fs::create_dir_all(&game).unwrap();
+        let link = root.join("home");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = Some("a.b.c".to_string());
+        // The launcher's db says /home, HOME says /var/home, and the other way round.
+        assert_eq!(
+            flatpak_app_of(&link.join(".var/app/a.b.c/data/game"), &real),
+            id
+        );
+        assert_eq!(flatpak_app_of(&game, &link), id);
+        assert_eq!(flatpak_app_of(&root.join("elsewhere"), &real), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_launcher_holding_a_folder_gets_the_grant() {
+        let dir = Path::new("/nope/game");
+        let candidate = |game: &str, app: Option<&str>| Candidate {
+            game_dir: game.into(),
+            source: Source::Twintail,
+            wine_prefix: None,
+            flatpak_app: app.map(String::from),
+        };
+        let apps = flatpak_apps_among(
+            vec![
+                candidate("/nope/game", Some("a.b.c")),
+                candidate("/nope/game", None),
+                candidate("/nope/game", Some("x.y.z")),
+                candidate("/nope/game", Some("a.b.c")),
+                candidate("/nope/other", Some("o.t.h")),
+            ],
+            dir,
+            Some("x.y.z".into()),
+        );
+        assert_eq!(apps, ["a.b.c", "x.y.z"]);
+        assert!(flatpak_apps_among(Vec::new(), dir, None).is_empty());
+        let own = flatpak_apps_among(Vec::new(), dir, Some("o.w.n".into()));
+        assert_eq!(own, ["o.w.n"]);
+    }
+
+    #[test]
     fn parses_binary_shortcuts() {
         let mut b = vec![0x00];
         b.extend(b"shortcuts\0");
@@ -671,6 +834,7 @@ mod tests {
             game_dir: game.clone(),
             source,
             wine_prefix,
+            flatpak_app: None,
         };
 
         let found = dedupe(vec![

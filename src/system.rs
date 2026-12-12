@@ -1,6 +1,8 @@
+use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
+use open_shen_install::detect;
 
 pub fn make_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -37,6 +39,124 @@ pub fn quote_arg(arg: &str) -> String {
     out.push_str(&"\\".repeat(slashes * 2));
     out.push('"');
     out
+}
+
+/// The `flatpak override` that applies `flag` (`--filesystem=`...) to `dirs` for `app`.
+fn flatpak_override_args(app: &str, flag: &str, dirs: &[&Path]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["override", "--user"].map(Into::into).into();
+    for dir in dirs {
+        let mut arg = OsString::from(flag);
+        arg.push(dir);
+        args.push(arg);
+    }
+    args.push(app.into());
+    args
+}
+
+/// `args` as one line a user can paste into a shell.
+fn shell_line(program: &str, args: &[OsString]) -> String {
+    let mut line = program.to_string();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        let plain = arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.=-:+@%,".contains(c));
+        line.push(' ');
+        if plain {
+            line.push_str(&arg);
+        } else {
+            line.push_str(&format!("'{}'", arg.replace('\'', "'\\''")));
+        }
+    }
+    line
+}
+
+/// Paths flatpak reserves for its own runtime.
+const FLATPAK_RESERVED: [&str; 10] = [
+    "/app", "/bin", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/sbin", "/usr",
+];
+
+/// Why flatpak can't take `dir` as a `--filesystem` value.
+fn flatpak_refuses(dir: &Path) -> Option<&'static str> {
+    if dir.to_string_lossy().contains(':') {
+        Some("it reads everything after a ':' as a mode suffix, so use a folder without one")
+    } else if FLATPAK_RESERVED.iter().any(|r| dir.starts_with(r)) {
+        Some("it reserves that location, so use a folder outside /usr, /etc and /app")
+    } else {
+        None
+    }
+}
+
+/// Does flatpak know `app`? Err when `flatpak` itself can't be run.
+fn flatpak_knows(app: &str) -> Result<bool> {
+    let out = std::process::Command::new("flatpak")
+        .args(["info", app])
+        .output()
+        .map_err(|e| {
+            anyhow!(
+                "Flatpak isn't installed or isn't visible from here ({e}), so the {app} \
+                 folder in ~/.var/app looks like a leftover of a removed launcher. \
+                 Nothing was granted"
+            )
+        })?;
+    Ok(out.status.success())
+}
+
+fn flatpak_override(app: &str, flag: &str, dirs: &[&Path]) -> Result<()> {
+    if !detect::is_flatpak_id(app) {
+        bail!("'{app}' isn't a Flatpak app id");
+    }
+    let args = flatpak_override_args(app, flag, dirs);
+    let out = std::process::Command::new("flatpak").args(&args).output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("{} ({})", stderr.trim(), out.status);
+    }
+    Ok(())
+}
+
+/// Lets a Flatpak launcher see `dirs`, which its sandbox hides by default.
+pub fn grant_flatpak_access(app: &str, dirs: &[&Path]) -> Result<()> {
+    if !detect::is_flatpak_id(app) {
+        bail!("'{app}' isn't a Flatpak app id");
+    }
+    if let Some((dir, why)) = dirs
+        .iter()
+        .find_map(|d| flatpak_refuses(d).map(|why| (d, why)))
+    {
+        bail!(
+            "Flatpak can't be given {} ({why}), so {app} can't see it",
+            dir.display()
+        );
+    }
+    let manual = shell_line(
+        "flatpak",
+        &flatpak_override_args(app, "--filesystem=", dirs),
+    );
+    if !flatpak_knows(app)? {
+        bail!(
+            "Flatpak has no app called {app}, so its folder in ~/.var/app looks like a \
+             leftover. If the launcher really is a Flatpak, run this yourself: {manual}"
+        );
+    }
+    flatpak_override(app, "--filesystem=", dirs)
+        .map_err(|e| anyhow!("{e}. Run this yourself: {manual}"))
+}
+
+/// Takes back what `grant_flatpak_access` gave `app`.
+pub fn revoke_flatpak_access(app: &str, dirs: &[&Path]) -> Result<()> {
+    if !detect::is_flatpak_id(app) {
+        bail!("'{app}' isn't a Flatpak app id");
+    }
+    let dirs: Vec<&Path> = dirs
+        .iter()
+        .copied()
+        .filter(|d| flatpak_refuses(d).is_none())
+        .collect();
+    if dirs.is_empty() || !flatpak_knows(app)? {
+        return Ok(());
+    }
+    flatpak_override(app, "--nofilesystem=", &dirs)
 }
 
 pub use imp::*;
@@ -307,6 +427,125 @@ mod tests {
         for (arg, quoted) in cases {
             assert_eq!(quote_arg(arg), quoted, "{arg}");
         }
+    }
+
+    #[test]
+    fn flatpak_override_is_one_filesystem_arg_per_folder() {
+        let args = flatpak_override_args(
+            "app.twintaillauncher.ttl",
+            "--filesystem=",
+            &[
+                Path::new("/h/.local/share/Genshin Impact/open-shen"),
+                Path::new("/d"),
+            ],
+        );
+        assert_eq!(
+            args,
+            [
+                "override",
+                "--user",
+                "--filesystem=/h/.local/share/Genshin Impact/open-shen",
+                "--filesystem=/d",
+                "app.twintaillauncher.ttl",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_line_quotes_only_what_needs_it() {
+        let args = ["--filesystem=/a b/it's", "--user"].map(OsString::from);
+        assert_eq!(
+            shell_line("flatpak", &args),
+            r"flatpak '--filesystem=/a b/it'\''s' --user"
+        );
+    }
+
+    #[test]
+    fn flatpak_override_can_take_access_back() {
+        let args = flatpak_override_args("a.b.c", "--nofilesystem=", &[Path::new("/d")]);
+        assert_eq!(args, ["override", "--user", "--nofilesystem=/d", "a.b.c"]);
+    }
+
+    #[test]
+    fn flatpak_refuses_what_it_would_misread() {
+        let refuses = |p: &str| flatpak_refuses(Path::new(p)).is_some();
+        assert!(refuses("/home/me/Games:2/open-shen"));
+        assert!(refuses("/mnt/a:ro"));
+        for reserved in [
+            "/usr",
+            "/usr/share/open-shen",
+            "/etc",
+            "/app",
+            "/proc/1",
+            "/lib64",
+        ] {
+            assert!(refuses(reserved), "{reserved}");
+        }
+        assert!(!refuses("/home/me/.local/share/Genshin Impact/open-shen"));
+        assert!(!refuses("/usrx/open-shen") && !refuses("/mnt/etc"));
+    }
+
+    #[test]
+    fn a_colon_folder_is_refused_before_any_command_is_built() {
+        let bad = Path::new("/home/me/Games:2/open-shen");
+        let err = grant_flatpak_access("app.twintaillauncher.ttl", &[bad, Path::new("/d")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("':'") && err.contains("without"), "{err}");
+        assert!(!err.contains("flatpak override"), "{err}");
+    }
+
+    #[test]
+    fn grant_and_revoke_refuse_an_id_that_could_be_an_option() {
+        for app in ["--user", "a.b", "a.b.c d", ""] {
+            assert!(
+                grant_flatpak_access(app, &[Path::new("/d")]).is_err(),
+                "{app}"
+            );
+            assert!(
+                revoke_flatpak_access(app, &[Path::new("/d")]).is_err(),
+                "{app}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_app_flatpak_doesnt_know_is_never_overridden() {
+        let app = "no.such.app.openshen";
+        let err = grant_flatpak_access(app, &[Path::new("/d")]).unwrap_err();
+        assert!(err.to_string().contains("leftover"), "{err}");
+        // Ok when flatpak says it has no such app, Err when flatpak isn't there at all.
+        if let Err(e) = revoke_flatpak_access(app, &[Path::new("/d")]) {
+            assert!(e.to_string().contains("Nothing was granted"), "{e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_line_round_trips_through_sh() {
+        let tricky = [
+            "plain",
+            "a b",
+            "it's",
+            "$HOME `id` $(id)",
+            "semi;colon && pipe|",
+            "new\nline",
+            "back\\slash \"dq\"",
+            "--filesystem=/x y/é",
+            "*?[a]",
+            "",
+        ];
+        let mut args = vec![OsString::from("%s\\0")];
+        args.extend(tricky.map(OsString::from));
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(shell_line("printf", &args))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let got: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+        let want: Vec<&[u8]> = tricky.iter().map(|t| t.as_bytes()).collect();
+        assert_eq!(&got[..want.len()], &want[..]);
     }
 
     #[test]
