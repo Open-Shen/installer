@@ -236,7 +236,10 @@ pub fn install(config: Config, report: Report) -> Result<()> {
         steps.insert(1, Step::RestorePrevious);
     }
     let mut client_sha = prior.as_ref().and_then(|p| p.client_sha256.clone());
-    let mut granted = Vec::new();
+    let mut flatpaks = Flatpaks {
+        apps: flatpak_apps,
+        granted: Vec::new(),
+    };
     for (index, step) in steps.iter().copied().enumerate() {
         report(Event::Step {
             index,
@@ -248,8 +251,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             &config,
             prior.as_ref(),
             wine_prefix.as_deref(),
-            &flatpak_apps,
-            &mut granted,
+            &mut flatpaks,
             &mut client_sha,
             report,
         )
@@ -259,13 +261,18 @@ pub fn install(config: Config, report: Report) -> Result<()> {
     Ok(())
 }
 
+/// The Flatpak apps holding the game, and those whose grant this install made.
+struct Flatpaks {
+    apps: Vec<String>,
+    granted: Vec<String>,
+}
+
 fn run_step(
     step: Step,
     c: &Config,
     prior: Option<&State>,
     wine_prefix: Option<&Path>,
-    flatpak_apps: &[String],
-    granted: &mut Vec<String>,
+    flatpaks: &mut Flatpaks,
     client_sha: &mut Option<String>,
     report: Report,
 ) -> Result<()> {
@@ -390,7 +397,12 @@ fn run_step(
                 report,
             )?;
             *client_sha = Some(new_sha);
-            write_state(c, client_sha, wine_prefix, flatpak_grant(prior, c, granted))?;
+            write_state(
+                c,
+                client_sha,
+                wine_prefix,
+                flatpak_grant(prior, c, &flatpaks.granted),
+            )?;
             // Here rather than in the elevated step, which only touches the game and HKLM.
             astrolabe::back_up(game, &c.install_dir)?;
             Ok(paths::remove_file_quiet(&staged)?)
@@ -426,7 +438,8 @@ fn run_step(
             }
             locations::write(&locations(c), wine_prefix)?;
             // The sandbox hides both folders from the game; a failed grant mustn't undo the install.
-            granted.extend(grant_flatpaks(c, flatpak_apps, report));
+            let granted = grant_flatpaks(c, &flatpaks.apps, report);
+            flatpaks.granted.extend(granted);
             Ok(())
         }
         Step::Programs => {
@@ -434,7 +447,12 @@ fn run_step(
         }
         Step::Finish => {
             let prefix = kept_prefix(prior, wine_prefix);
-            write_state(c, client_sha, prefix, flatpak_grant(prior, c, granted))
+            write_state(
+                c,
+                client_sha,
+                prefix,
+                flatpak_grant(prior, c, &flatpaks.granted),
+            )
         }
     }
 }
@@ -1333,8 +1351,10 @@ mod tests {
             &c,
             None,
             Some(&prefix),
-            &[],
-            &mut Vec::new(),
+            &mut Flatpaks {
+                apps: Vec::new(),
+                granted: Vec::new(),
+            },
             &mut None,
             &quiet,
         )
@@ -1353,8 +1373,10 @@ mod tests {
             &other,
             None,
             Some(&prefix),
-            &[],
-            &mut Vec::new(),
+            &mut Flatpaks {
+                apps: Vec::new(),
+                granted: Vec::new(),
+            },
             &mut None,
             &quiet,
         )
@@ -1403,14 +1425,16 @@ mod tests {
             wine_prefix: Some("/pfx".into()),
             ..State::default()
         };
-        let mut granted = Vec::new();
+        let mut flatpaks = Flatpaks {
+            apps: Vec::new(),
+            granted: Vec::new(),
+        };
         run_step(
             Step::Finish,
             &c,
             Some(&prior),
             None,
-            &[],
-            &mut granted,
+            &mut flatpaks,
             &mut None,
             &quiet,
         )
