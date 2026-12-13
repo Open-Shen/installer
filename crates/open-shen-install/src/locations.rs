@@ -458,9 +458,15 @@ mod imp {
             }
             out.push_str(section);
         }
-        let tmp = file.with_extension("reg.open-shen");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, file).map_err(fs_error("write", file))
+        let tmp = paths::write_temp(
+            |n| file.with_extension(format!("reg.open-shen-{n}")),
+            |tmp| std::io::Write::write_all(&mut std::fs::File::create_new(tmp)?, out.as_bytes()),
+        )?;
+        let result = std::fs::rename(&tmp, file).map_err(fs_error("write", file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -572,7 +578,12 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "not a registry file\n"
         );
-        assert!(!root.join("system.reg.open-shen").exists());
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["system.reg"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 

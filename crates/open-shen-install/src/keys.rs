@@ -121,12 +121,10 @@ fn generate() -> Result<Vec<u8>, Error> {
 /// False when another installer placed `path` first.
 fn write(dir: &Path, path: &Path, der: &[u8]) -> Result<bool, Error> {
     // In `dir`, since the server refuses any stray file in `client/`.
-    let tmp = dir.join(format!(".open-shen-key-{}.part", std::process::id()));
-    crate::paths::remove_file_quiet(&tmp)?;
-    if let Err(e) = write_new(&tmp, der) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(fs_error("write", &tmp)(e));
-    }
+    let tmp = crate::paths::write_temp(
+        |n| dir.join(format!(".open-shen-key-{n}.part")),
+        |tmp| write_new(tmp, der),
+    )?;
     // A hard link, unlike a rename, fails rather than replace a key placed meanwhile.
     let linked = std::fs::hard_link(&tmp, path);
     let _ = std::fs::remove_file(&tmp);
@@ -264,6 +262,22 @@ mod tests {
         );
         std::fs::write(client.join("2.pem"), b"mine").unwrap();
         assert_eq!(names(&dir(&root)).len(), 6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn threads_placing_keys_at_once_each_finish() {
+        let root = scratch("threads");
+        let dir = dir(&root);
+        let written: usize = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8).map(|_| s.spawn(|| place(&dir))).collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap().len())
+                .sum()
+        });
+        assert_eq!(written, 6);
+        assert_eq!(listing(&dir), ["client", "password.der", "server.der"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
