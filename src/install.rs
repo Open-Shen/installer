@@ -7,7 +7,7 @@ use open_shen_install::config::{Config, Edition};
 use open_shen_install::locations::{self, Locations, Server};
 use open_shen_install::net::{self, Stream};
 use open_shen_install::state::{self, FlatpakGrant, State};
-use open_shen_install::{detect, gm, keys, paths};
+use open_shen_install::{detect, gm, keys, paths, server_config};
 
 use crate::system;
 
@@ -75,6 +75,7 @@ enum Step {
     RestorePrevious,
     Download(Stream),
     ServerKeys,
+    ServerConfig,
     Patch,
     TrustServer,
     CopyInstaller,
@@ -91,6 +92,7 @@ impl Step {
             Step::RestorePrevious => "Restoring the previously patched game".into(),
             Step::Download(s) => format!("Downloading {}", s.label()),
             Step::ServerKeys => "Creating server keys".into(),
+            Step::ServerConfig => "Writing the server config".into(),
             Step::Patch => "Patching the game".into(),
             Step::TrustServer => "Updating the trusted server".into(),
             Step::CopyInstaller => "Copying the uninstaller".into(),
@@ -105,7 +107,11 @@ impl Step {
 fn plan(c: &Config) -> Vec<Step> {
     let mut steps = vec![Step::Prepare];
     if c.install_server {
-        steps.extend([Step::ServerKeys, Step::Download(Stream::Resources)]);
+        steps.extend([
+            Step::ServerKeys,
+            Step::ServerConfig,
+            Step::Download(Stream::Resources),
+        ]);
     }
     if c.install_launcher {
         steps.push(Step::Download(Stream::Compass));
@@ -243,6 +249,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
         steps.insert(1, Step::RestorePrevious);
     }
     let mut client_sha = prior.as_ref().and_then(|p| p.client_sha256.clone());
+    let mut config_sha = prior.as_ref().and_then(|p| p.server_config_sha256.clone());
     let mut flatpaks = Flatpaks {
         apps: flatpak_apps,
         granted: Vec::new(),
@@ -260,6 +267,7 @@ pub fn install(config: Config, report: Report) -> Result<()> {
             wine_prefix.as_deref(),
             &mut flatpaks,
             &mut client_sha,
+            &mut config_sha,
             report,
         );
         if let (Err(e), Step::Download(Stream::Gm)) = (&result, step) {
@@ -287,6 +295,7 @@ fn run_step(
     wine_prefix: Option<&Path>,
     flatpaks: &mut Flatpaks,
     client_sha: &mut Option<String>,
+    config_sha: &mut Option<String>,
     report: Report,
 ) -> Result<()> {
     match step {
@@ -389,6 +398,17 @@ fn run_step(
             }
             Ok(())
         }
+        Step::ServerConfig => {
+            let path = c.user_dir.join("server").join("open-shen.toml");
+            let resources = c.user_dir.join("resources.zip");
+            let wrote = server_config::write_default(&path, &resources)?;
+            let verb = if wrote.is_some() { "Wrote" } else { "Kept" };
+            log(report, format!("{verb} {}", path.display()));
+            if wrote.is_some() {
+                *config_sha = wrote;
+            }
+            Ok(())
+        }
         Step::Patch => {
             let game = c
                 .game_dir
@@ -416,6 +436,7 @@ fn run_step(
             write_state(
                 c,
                 client_sha,
+                config_sha,
                 wine_prefix,
                 flatpak_grant(prior, c, &flatpaks.granted),
             )?;
@@ -467,6 +488,7 @@ fn run_step(
             write_state(
                 c,
                 client_sha,
+                config_sha,
                 prefix,
                 flatpak_grant(prior, c, &flatpaks.granted),
             )
@@ -524,6 +546,7 @@ fn revoke_flatpaks(grant: &FlatpakGrant, report: Report) {
 fn write_state(
     c: &Config,
     client_sha: &Option<String>,
+    config_sha: &Option<String>,
     wine_prefix: Option<&Path>,
     flatpak: FlatpakGrant,
 ) -> Result<()> {
@@ -534,6 +557,7 @@ fn write_state(
             ..c.clone()
         },
         client_sha256: client_sha.clone().filter(|_| c.patch_game),
+        server_config_sha256: config_sha.clone(),
         wine_prefix: wine_prefix.map(Path::to_path_buf),
         flatpak,
     };
@@ -1396,6 +1420,7 @@ mod tests {
                 granted: Vec::new(),
             },
             &mut None,
+            &mut None,
             &quiet,
         )
         .unwrap();
@@ -1417,6 +1442,7 @@ mod tests {
                 apps: Vec::new(),
                 granted: Vec::new(),
             },
+            &mut None,
             &mut None,
             &quiet,
         )
@@ -1476,11 +1502,56 @@ mod tests {
             None,
             &mut flatpaks,
             &mut None,
+            &mut None,
             &quiet,
         )
         .unwrap();
         let saved = state::read(&root).unwrap();
         assert_eq!(saved.wine_prefix.as_deref(), Some(Path::new("/pfx")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_server_config_hash_changes_only_when_the_file_is_written() {
+        let root = std::env::temp_dir().join(format!("osi-config-sha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let c = Config {
+            preset: open_shen_install::config::Preset::ServerOnly,
+            install_dir: root.join("install"),
+            user_dir: root.join("data"),
+            ..Config::default()
+        }
+        .normalized();
+        std::fs::create_dir_all(&c.install_dir).unwrap();
+        let mut flatpaks = Flatpaks {
+            apps: Vec::new(),
+            granted: Vec::new(),
+        };
+        let mut run = |step, config_sha: &mut Option<String>| {
+            run_step(
+                step,
+                &c,
+                None,
+                None,
+                &mut flatpaks,
+                &mut None,
+                config_sha,
+                &quiet,
+            )
+            .unwrap();
+        };
+        let file = c.user_dir.join("server").join("open-shen.toml");
+
+        let mut written = Some("prior".to_owned());
+        run(Step::ServerConfig, &mut written);
+        assert_eq!(written, Some(astrolabe::sha256_file(&file).unwrap()));
+        let mut kept = Some("prior".to_owned());
+        run(Step::ServerConfig, &mut kept);
+        assert_eq!(kept.as_deref(), Some("prior"));
+
+        run(Step::Finish, &mut written);
+        let saved = state::read(&c.install_dir).unwrap();
+        assert_eq!(saved.server_config_sha256, written);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1497,6 +1568,7 @@ mod tests {
         let server = Config::for_preset(open_shen_install::config::Preset::ServerOnly);
         let labels: Vec<String> = plan(&server).iter().map(|s| s.label()).collect();
         assert!(labels.contains(&"Creating server keys".to_string()));
+        assert!(labels.contains(&"Writing the server config".to_string()));
         assert!(labels.contains(&"Downloading YS Compass".to_string()));
         assert!(labels.contains(&"Adding the YS Compass shortcut".to_string()));
     }
