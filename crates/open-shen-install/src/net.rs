@@ -115,7 +115,7 @@ impl Manifest {
     }
 }
 
-/// Sends a GET; a 4xx or 5xx becomes `Error::Status` with the start of its body.
+/// Sends a GET; a 4xx or 5xx becomes `Error::Status`, with the start of a plain text body.
 fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq::Body>, Error> {
     let mut resp = AGENT
         .get(url)
@@ -133,12 +133,21 @@ fn get(url: &str, timeout: Option<Duration>) -> Result<ureq::http::Response<ureq
         return Ok(resp);
     }
 
+    // An HTML or XML error page from a proxy or blob store makes a useless reason.
+    let plain = resp
+        .headers()
+        .get(ureq::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"));
     let mut body = Vec::new();
-    let _ = resp
-        .body_mut()
-        .as_reader()
-        .take(1024)
-        .read_to_end(&mut body);
+    if plain {
+        let _ = resp
+            .body_mut()
+            .as_reader()
+            .take(1024)
+            .read_to_end(&mut body);
+    }
     let reason = String::from_utf8_lossy(&body).trim().to_owned();
     Err(Error::Status {
         url: url.to_owned(),
@@ -215,7 +224,17 @@ pub fn download(
     mut progress: impl FnMut(u64, Option<u64>) -> ControlFlow<()>,
 ) -> Result<String, Error> {
     let mut resp = get(&dl.url, None)?;
-    let total = resp.body().content_length().or(dl.expect.map(|r| r.size));
+    let length = resp.body().content_length();
+    if let (Some(r), Some(got)) = (dl.expect, length)
+        && got > r.size
+    {
+        return Err(Error::Size {
+            url: dl.url.clone(),
+            got,
+            want: r.size,
+        });
+    }
+    let total = length.or(dl.expect.map(|r| r.size));
     let part = part_path(dest);
     let legacy = dest.with_extension("part");
     if legacy != part {
@@ -239,9 +258,17 @@ pub fn download(
             if n == 0 {
                 break;
             }
+            done += n as u64;
+            // Stop before a broken or hostile redirect target fills the disk.
+            if let Some(r) = dl.expect.filter(|r| done > r.size) {
+                return Err(Error::Size {
+                    url: dl.url.clone(),
+                    got: done,
+                    want: r.size,
+                });
+            }
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n])?;
-            done += n as u64;
             if progress(done, total).is_break() {
                 return Err(Error::Cancelled);
             }
@@ -309,15 +336,28 @@ mod tests {
     }
 
     fn serve_status(status: &'static str, body: Vec<u8>) -> String {
+        serve_typed(status, "text/plain; charset=utf-8", body)
+    }
+
+    fn serve_typed(status: &'static str, mime: &'static str, body: Vec<u8>) -> String {
+        let length = format!("Content-Length: {}\r\n", body.len());
+        serve_raw(
+            format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{length}\r\n"),
+            body,
+        )
+    }
+
+    /// No Content-Length, so the body runs until the connection closes.
+    fn serve_unsized(body: Vec<u8>) -> String {
+        serve_raw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(), body)
+    }
+
+    fn serve_raw(head: String, body: Vec<u8>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let _ = stream.read(&mut [0u8; 4096]);
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
             let _ = stream.write_all(head.as_bytes());
             let _ = stream.write_all(&body);
         });
@@ -348,6 +388,82 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert!(err.unwrap_err().to_string().ends_with(" answered 503"));
+    }
+
+    #[test]
+    fn an_error_page_that_isnt_plain_text_gives_no_reason() {
+        for mime in [
+            "text/html; charset=utf-8",
+            "application/xml",
+            "text/plain-ish",
+        ] {
+            let url = serve_typed("403 Forbidden", mime, b"<Error>\nDenied</Error>".to_vec());
+            let err = fetch_manifest(&url, Stream::Resources).unwrap_err();
+            assert!(
+                matches!(err, Error::Status { reason: None, .. }),
+                "{mime}: {err:?}"
+            );
+        }
+        let url = serve_typed("404 Not Found", "Text/Plain", b"gone".to_vec());
+        let err = fetch_manifest(&url, Stream::Resources).unwrap_err();
+        assert!(err.to_string().ends_with(" answered 404: gone"), "{err}");
+    }
+
+    #[test]
+    fn a_body_past_the_release_size_stops_the_download() {
+        let release = Release {
+            version: "0.4.0".into(),
+            sha256: "aa".into(),
+            size: 10,
+            released: None,
+        };
+        let dir = scratch("oversize");
+        let dest = dir.join("big.zip");
+        let dl = Download {
+            url: serve_unsized(vec![0; 1 << 20]),
+            expect: Some(&release),
+        };
+        let mut most = 0;
+        let result = download(&dl, &dest, |done, _| {
+            most = done;
+            ControlFlow::Continue(())
+        });
+        assert!(
+            matches!(result, Err(Error::Size { want: 10, .. })),
+            "{result:?}"
+        );
+        assert!(most <= 10, "{most}");
+        assert!(dir.exists() && !part_path(&dest).exists() && !dest.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_content_length_past_the_release_size_fails_before_any_write() {
+        let release = Release {
+            version: "0.4.0".into(),
+            sha256: "aa".into(),
+            size: 10,
+            released: None,
+        };
+        let dir = scratch("too-long");
+        let dest = dir.join("big.zip");
+        let dl = Download {
+            url: serve(vec![0; 1 << 20]),
+            expect: Some(&release),
+        };
+        let result = download(&dl, &dest, |_, _| panic!("no progress before the check"));
+        assert!(
+            matches!(
+                result,
+                Err(Error::Size {
+                    got: 1048576,
+                    want: 10,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(!dir.exists());
     }
 
     #[test]
