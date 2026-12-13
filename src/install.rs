@@ -1497,5 +1497,7 @@ mod tests {
         let server = Config::for_preset(open_shen_install::config::Preset::ServerOnly);
         let labels: Vec<String> = plan(&server).iter().map(|s| s.label()).collect();
         assert!(labels.contains(&"Creating server keys".to_string()));
+        assert!(labels.contains(&"Downloading YS Compass".to_string()));
+        assert!(labels.contains(&"Adding the YS Compass shortcut".to_string()));
     }
 }

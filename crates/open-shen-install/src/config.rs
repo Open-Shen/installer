@@ -54,8 +54,8 @@ impl Preset {
     /// (patch_game, install_server, install_launcher), or None for Custom.
     fn components(self) -> Option<(bool, bool, bool)> {
         match self {
-            Preset::ServerOnly => Some((false, true, false)),
-            Preset::ClientOnly => Some((true, false, false)),
+            Preset::ServerOnly => Some((false, true, true)),
+            Preset::ClientOnly => Some((true, false, true)),
             Preset::LauncherOnly => Some((false, false, true)),
             Preset::Custom => None,
         }
@@ -64,10 +64,10 @@ impl Preset {
     pub fn description(self) -> &'static str {
         match self {
             Preset::ServerOnly => {
-                "Installs the Open Shen server and its resources. The game is not touched."
+                "Installs the Open Shen server, its resources and YS Compass. The game is not touched."
             }
             Preset::ClientOnly => {
-                "Patches the game so it can connect to a server someone else hosts."
+                "Patches the game to join a server someone else hosts, and installs YS Compass."
             }
             Preset::LauncherOnly => "Installs YS Compass, the launcher for managing Open Shen.",
             Preset::Custom => "Choose every option yourself. Starts from the recommended setup.",
@@ -356,7 +356,8 @@ mod tests {
     #[test]
     fn client_only_never_offline() {
         let c = Config::for_preset(Preset::ClientOnly);
-        assert!(c.patch_game && !c.install_server && !c.install_launcher);
+        assert!(c.patch_game && !c.install_server);
+        assert_eq!(c.install_launcher, paths::compass_platform().is_some());
         assert_eq!(c.edition, Edition::Patch);
         assert!(c.locked(Opt::EditionOffline).is_some());
         assert!(c.locked(Opt::Resources).is_some());
@@ -468,7 +469,8 @@ mod tests {
     fn preset_from_toml_forces_its_components() {
         let c: Config = toml::from_str("preset = \"server-only\"\npatch_game = true\n").unwrap();
         let c = c.normalized();
-        assert!(!c.patch_game && c.install_server && !c.install_launcher);
+        assert!(!c.patch_game && c.install_server);
+        assert_eq!(c.install_launcher, paths::compass_platform().is_some());
     }
 
     #[test]
