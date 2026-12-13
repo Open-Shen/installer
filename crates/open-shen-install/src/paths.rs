@@ -31,7 +31,9 @@ pub fn is_ours(name: &str) -> bool {
         "resources",
     ];
     let exes = ["open-shen", "ys-compass", "open-shen-installer"].map(|n| format!("{n}{EXE}"));
-    exes.iter().any(|e| e == name)
+    // Compass's own updater stages these beside its exe.
+    let compass_update = ["new", "old"].map(|ext| format!("ys-compass{EXE}.{ext}"));
+    exes.iter().chain(&compass_update).any(|e| e == name)
         || [
             astrolabe::ORIGINAL,
             astrolabe::LEGACY_ORIGINAL,
@@ -205,6 +207,11 @@ mod tests {
         );
         assert!(is_ours(&format!("open-shen{EXE}.part")) && is_ours("open-shen-client.dll.part"));
         assert!(!is_ours("notes.old") && !is_ours("game.part"));
+        let compass = format!("ys-compass{EXE}");
+        for suffix in [".new", ".new.part", ".old"] {
+            assert!(is_ours(&format!("{compass}{suffix}")), "{suffix}");
+        }
+        assert!(!is_ours(&format!("open-shen{EXE}.new")) && !is_ours("ys-compass.new.old"));
     }
 
     #[test]
