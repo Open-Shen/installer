@@ -11,7 +11,7 @@ What the Open Shen installer needs from `https://autopatch.openshen.net`. Everyt
 | `latest` | Accepted wherever `{version}` is. Must serve the same bytes as the manifest's `latest` entry. |
 | Download responses | `200` with the raw file bytes, `Content-Type: application/octet-stream`, and a `Content-Length` (the installer draws its progress bar from it). A `302`/`307` redirect to a CDN is fine; the installer follows redirects. |
 | Manifest responses | `200`, `Content-Type: application/json`, UTF-8, the schema below. |
-| Errors | `404` for an unknown platform, edition or version. `400` for a missing or bad `edition`. Body may be plain text; the installer shows the status code only. |
+| Errors | `404` for an unknown platform, edition or version. `400` for a missing or bad `edition`. The installer shows the status code, plus the first 1024 bytes of a `text/plain` body, trimmed, as the reason. |
 | Caching | Concrete-version downloads are immutable: `Cache-Control: public, max-age=31536000, immutable`. `latest` downloads and all manifests: `max-age=300` or less. |
 | User-Agent | The installer sends `open-shen-installer/<installer version> (<os>-<arch>)`. Informational only. |
 

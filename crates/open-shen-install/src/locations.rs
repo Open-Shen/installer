@@ -55,6 +55,326 @@ impl Server {
     }
 }
 
+/// Single values in a Wine `user.reg` or `system.reg`, read and written the way Wine does.
+pub mod reg {
+    use std::fmt::Write as _;
+    use std::ops::Range;
+
+    /// Wine wraps a binary value's line once it passes this many characters.
+    const WRAP_AFTER: usize = 76;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum Value {
+        Sz(String),
+        Dword(u32),
+        Binary(Vec<u8>),
+    }
+
+    /// Does the file hold `key`, a path like `Software\miHoYo` under the file's hive?
+    pub fn has_key(text: &str, key: &str) -> bool {
+        let lines: Vec<&str> = text.split('\n').collect();
+        section(&lines, key).is_some()
+    }
+
+    /// `name` under `key`, `""` being the default; `None` if missing or of another type.
+    pub fn read_value(text: &str, key: &str, name: &str) -> Option<Value> {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let entry = entry(&lines, section(&lines, key)?, name)?;
+        parse(&lines[entry], name)
+    }
+
+    /// Replaces `name` under `key` or adds it at the key's end; `None` when the file lacks `key`.
+    pub fn set_value(text: &str, key: &str, name: &str, value: &Value) -> Option<String> {
+        let written = encode(name, value);
+        let mut lines: Vec<&str> = text.split('\n').collect();
+        let section = section(&lines, key)?;
+        let at = entry(&lines, section.clone(), name).unwrap_or(section.end..section.end);
+        lines.splice(at, written.split('\n'));
+        Some(lines.join("\n"))
+    }
+
+    /// The lines under `key`'s header, up to the blank line or header that ends them.
+    fn section(lines: &[&str], key: &str) -> Option<Range<usize>> {
+        let header = format!("[{}]", escape(key, b"[]"));
+        let start = lines.iter().position(|line| {
+            line.get(..header.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(&header))
+        })? + 1;
+        let end = lines[start..]
+            .iter()
+            .position(|line| line.is_empty() || line.starts_with('['))
+            .map_or(lines.len(), |length| start + length);
+        Some(start..end)
+    }
+
+    /// The value's first line and the continuation lines after it.
+    fn entry(lines: &[&str], section: Range<usize>, name: &str) -> Option<Range<usize>> {
+        let opening = opening(name);
+        // Wine matches names without case, and a later duplicate overwrites an earlier one.
+        let start = section.start
+            + lines[section.clone()].iter().rposition(|line| {
+                line.get(..opening.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&opening))
+            })?;
+        let mut end = start + 1;
+        while end < section.end && lines[end - 1].ends_with('\\') {
+            end += 1;
+        }
+        Some(start..end)
+    }
+
+    /// How the value's line starts; Wine writes the default value as `@=`.
+    fn opening(name: &str) -> String {
+        if name.is_empty() {
+            "@=".into()
+        } else {
+            format!("\"{}\"=", escape(name, b"\"\""))
+        }
+    }
+
+    fn parse(lines: &[&str], name: &str) -> Option<Value> {
+        let opening = opening(name).len();
+        let first = lines[0].get(opening..)?;
+        if let Some(quoted) = first.strip_prefix('"') {
+            return Some(Value::Sz(unescape(quoted.strip_suffix('"')?)));
+        }
+        let joined: String = lines
+            .iter()
+            .map(|line| line.trim_start().trim_end_matches('\\'))
+            .collect();
+        let data = joined.get(opening..)?;
+        if let Some(hex) = data.strip_prefix("hex:") {
+            if hex.is_empty() {
+                return Some(Value::Binary(Vec::new()));
+            }
+            return hex
+                .split(',')
+                .map(|byte| u8::from_str_radix(byte, 16).ok())
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Binary);
+        }
+        let dword = data.strip_prefix("dword:")?;
+        u32::from_str_radix(dword, 16).ok().map(Value::Dword)
+    }
+
+    /// The value's lines as Wine writes them.
+    fn encode(name: &str, value: &Value) -> String {
+        let opening = opening(name);
+        let bytes = match value {
+            Value::Sz(text) => return format!("{opening}\"{}\"", escape(text, b"\"\"")),
+            Value::Dword(number) => return format!("{opening}dword:{number:08x}"),
+            Value::Binary(bytes) => bytes,
+        };
+        let mut out = format!("{opening}hex:");
+        let mut count = out.len();
+        for (index, byte) in bytes.iter().enumerate() {
+            let _ = write!(out, "{byte:02x}");
+            count += 2;
+            if index + 1 < bytes.len() {
+                out.push(',');
+                count += 1;
+                if count > WRAP_AFTER {
+                    out.push_str("\\\n  ");
+                    count = 2;
+                }
+            }
+        }
+        out
+    }
+
+    /// Wine's `dump_strW`: `quotes` are `[]` in a key path and `""` in a name or string.
+    pub(super) fn escape(s: &str, quotes: &[u8; 2]) -> String {
+        const LETTERS: &[u8; 32] = b".......abtnvfr.............e....";
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = String::new();
+        for (index, &unit) in units.iter().enumerate() {
+            let next = units.get(index + 1).copied().unwrap_or(0);
+            let next_is = |digits: &str| next < 128 && digits.contains(next as u8 as char);
+            match unit {
+                128.. if next_is("0123456789abcdefABCDEF") => {
+                    let _ = write!(out, "\\x{unit:04x}");
+                }
+                128.. => {
+                    let _ = write!(out, "\\x{unit:x}");
+                }
+                0..32 if LETTERS[usize::from(unit)] != b'.' => {
+                    out.push('\\');
+                    out.push(char::from(LETTERS[usize::from(unit)]));
+                }
+                0..32 if next_is("01234567") => {
+                    let _ = write!(out, "\\{unit:03o}");
+                }
+                0..32 => {
+                    let _ = write!(out, "\\{unit:o}");
+                }
+                _ => {
+                    let c = unit as u8;
+                    if c == b'\\' || quotes.contains(&c) {
+                        out.push('\\');
+                    }
+                    out.push(char::from(c));
+                }
+            }
+        }
+        out
+    }
+
+    /// Undoes Wine's .reg string escapes, as wineserver's `parse_strW` reads them.
+    pub(super) fn unescape(s: &str) -> String {
+        let mut units = Vec::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            let c = match chars.next_if(|_| c == '\\') {
+                None => c,
+                Some(e @ '0'..='7') => {
+                    units.push(digits(&mut chars, 8, 2, e as u16 - u16::from(b'0')));
+                    continue;
+                }
+                Some('x') if chars.peek().is_some_and(char::is_ascii_hexdigit) => {
+                    units.push(digits(&mut chars, 16, 4, 0));
+                    continue;
+                }
+                Some('a') => '\x07',
+                Some('b') => '\x08',
+                Some('e') => '\x1b',
+                Some('f') => '\x0c',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('v') => '\x0b',
+                Some(other) => other,
+            };
+            units.extend(c.encode_utf16(&mut [0; 2]).iter());
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Up to `max` more digits of an escape, onto `value`.
+    fn digits(
+        chars: &mut std::iter::Peekable<std::str::Chars>,
+        radix: u32,
+        max: usize,
+        mut value: u16,
+    ) -> u16 {
+        for _ in 0..max {
+            let Some(d) = chars.next_if(|c| c.is_digit(radix)) else {
+                break;
+            };
+            value = value * radix as u16 + d.to_digit(radix).expect("checked") as u16;
+        }
+        value
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const TEXT: &str = "WINE REGISTRY Version 2\n\n[Software\\\\miHoYo\\\\Genshin Impact] 1\n\
+            #time=1db\n\"Height_h1\"=dword:000002d0\n\"Blob_h2\"=hex:7b,22,00\n\
+            \"Path\"=\"C:\\\\x\\\\\"\n\n[Software\\\\Wine] 1\n\"A\"=dword:00000001\n";
+        const KEY: &str = r"Software\miHoYo\Genshin Impact";
+
+        #[test]
+        fn values_read_by_key_and_name() {
+            assert!(has_key(TEXT, r"software\MIHOYO\genshin impact"));
+            assert!(!has_key(TEXT, r"Software\miHoYo"));
+            assert_eq!(read_value(TEXT, KEY, "height_h1"), Some(Value::Dword(720)));
+            assert_eq!(
+                read_value(TEXT, KEY, "Blob_h2"),
+                Some(Value::Binary(b"{\"\0".to_vec()))
+            );
+            assert_eq!(
+                read_value(TEXT, KEY, "Path"),
+                Some(Value::Sz(r"C:\x\".into()))
+            );
+            assert_eq!(read_value(TEXT, KEY, "A"), None);
+        }
+
+        #[test]
+        fn a_changed_value_replaces_only_its_own_line() {
+            let written = set_value(TEXT, KEY, "Height_h1", &Value::Dword(1080)).unwrap();
+            assert_eq!(written, TEXT.replace("dword:000002d0", "dword:00000438"));
+            let blob = read_value(TEXT, KEY, "Blob_h2").unwrap();
+            assert_eq!(
+                set_value(TEXT, KEY, "Blob_h2", &blob).as_deref(),
+                Some(TEXT)
+            );
+            let path = read_value(TEXT, KEY, "Path").unwrap();
+            assert_eq!(set_value(TEXT, KEY, "Path", &path).as_deref(), Some(TEXT));
+        }
+
+        #[test]
+        fn an_empty_name_is_the_default_value() {
+            let text = "WINE REGISTRY Version 2\n\n[A] 1\n\"B\"=dword:00000001\n";
+            let written = set_value(text, "A", "", &Value::Sz("x".into())).unwrap();
+            assert_eq!(written, format!("{text}@=\"x\"\n"));
+            assert_eq!(read_value(&written, "A", ""), Some(Value::Sz("x".into())));
+            let changed = set_value(&written, "A", "", &Value::Dword(2)).unwrap();
+            assert_eq!(changed, format!("{text}@=dword:00000002\n"));
+        }
+
+        #[test]
+        fn names_match_without_case_and_the_last_duplicate_wins() {
+            let text = "WINE REGISTRY Version 2\n\n[A] 1\n\"Name\"=dword:00000001\n\"NAME\"=dword:00000002\n\"Other\"=dword:00000003\n";
+            let written = set_value(text, "A", "name", &Value::Dword(9)).unwrap();
+            assert_eq!(read_value(text, "A", "name"), Some(Value::Dword(2)));
+            assert_eq!(
+                written,
+                "WINE REGISTRY Version 2\n\n[A] 1\n\"Name\"=dword:00000001\n\"name\"=dword:00000009\n\"Other\"=dword:00000003\n"
+            );
+        }
+
+        #[test]
+        fn a_new_value_goes_at_the_end_of_its_key_and_a_missing_key_takes_none() {
+            let value = Value::Sz("Open \"Shen\" données\n".into());
+            let written = set_value(TEXT, KEY, "New", &value).unwrap();
+            assert!(
+                written.contains("\"Path\"=\"C:\\\\x\\\\\"\n\"New\"=\"Open \\\"Shen\\\" donn\\x00e9es\\n\"\n\n[Software\\\\Wine]"),
+                "{written}"
+            );
+            assert_eq!(read_value(&written, KEY, "New"), Some(value));
+            assert_eq!(
+                set_value(TEXT, r"Software\miHoYo\原神", "New", &Value::Dword(1)),
+                None
+            );
+        }
+
+        #[test]
+        fn a_long_binary_wraps_where_wine_wraps_it() {
+            let text = "WINE REGISTRY Version 2\n\n[A] 1\n";
+            let value = Value::Binary((0..60).collect());
+            let written = set_value(text, "A", "B", &value).unwrap();
+            let lines: Vec<_> = written.lines().skip(3).collect();
+            assert_eq!(lines.len(), 3, "{written}");
+            assert!(lines[0].starts_with("\"B\"=hex:00,01,") && lines[0].ends_with("16,\\"));
+            assert!(lines[1].starts_with("  17,"), "{written}");
+            assert_eq!(read_value(&written, "A", "B"), Some(value));
+        }
+
+        #[test]
+        fn escapes_follow_wines_dump_str() {
+            assert_eq!(escape("\u{e9}a", b"[]"), r"\x00e9a");
+            assert_eq!(escape("\u{e9}z", b"[]"), r"\xe9z");
+            assert_eq!(escape("\u{e9}", b"[]"), r"\xe9");
+            assert_eq!(escape("a[b]\\\"", b"[]"), r#"a\[b\]\\""#);
+            assert_eq!(escape("\"\t\u{1}7\u{1}x", b"\"\""), r#"\"\t\0017\1x"#);
+            for s in ["\u{e9}a\u{1}7\"\\", "原神\u{1f600}"] {
+                assert_eq!(unescape(&escape(s, b"\"\"")), s);
+            }
+        }
+
+        #[test]
+        fn a_non_ascii_key_matches_its_escaped_header() {
+            let text = "WINE REGISTRY Version 2\n\n[Software\\\\miHoYo\\\\\\x539f\\x795e] 1\n\"A\"=dword:00000002\n";
+            assert_eq!(
+                read_value(text, r"Software\miHoYo\原神", "A"),
+                Some(Value::Dword(2))
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::path::{Path, PathBuf};
@@ -333,70 +653,10 @@ mod imp {
                 && let Some((name, value)) = line.split_once("\"=\"")
                 && let (Some(name), Some(value)) = (name.strip_prefix('"'), value.strip_suffix('"'))
             {
-                values.push((name.to_owned(), reg_unescape(value)));
+                values.push((name.to_owned(), super::reg::unescape(value)));
             }
         }
         values
-    }
-
-    /// Undoes Wine's .reg string escapes, as wineserver's `parse_strW` reads them.
-    fn reg_unescape(s: &str) -> String {
-        let mut units = Vec::new();
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            let c = match chars.next_if(|_| c == '\\') {
-                None => c,
-                Some(e @ '0'..='7') => {
-                    units.push(digits(&mut chars, 8, 2, e as u16 - u16::from(b'0')));
-                    continue;
-                }
-                Some('x') if chars.peek().is_some_and(char::is_ascii_hexdigit) => {
-                    units.push(digits(&mut chars, 16, 4, 0));
-                    continue;
-                }
-                Some('a') => '\x07',
-                Some('b') => '\x08',
-                Some('e') => '\x1b',
-                Some('f') => '\x0c',
-                Some('n') => '\n',
-                Some('r') => '\r',
-                Some('t') => '\t',
-                Some('v') => '\x0b',
-                Some(other) => other,
-            };
-            units.extend(c.encode_utf16(&mut [0; 2]).iter());
-        }
-        String::from_utf16_lossy(&units)
-    }
-
-    /// Up to `max` more digits of an escape, onto `value`.
-    fn digits(
-        chars: &mut std::iter::Peekable<std::str::Chars>,
-        radix: u32,
-        max: usize,
-        mut value: u16,
-    ) -> u16 {
-        for _ in 0..max {
-            let Some(d) = chars.next_if(|c| c.is_digit(radix)) else {
-                break;
-            };
-            value = value * radix as u16 + d.to_digit(radix).expect("checked") as u16;
-        }
-        value
-    }
-
-    /// user.reg string escaping: backslash and quote escaped, non-ASCII as 4-digit \x units.
-    fn reg_escape(s: &str) -> String {
-        let mut out = String::new();
-        for unit in s.encode_utf16() {
-            match unit {
-                0x5c => out.push_str("\\\\"),
-                0x22 => out.push_str("\\\""),
-                0x20..=0x7e => out.push(unit as u8 as char),
-                _ => out.push_str(&format!("\\x{unit:04x}")),
-            }
-        }
-        out
     }
 
     /// Writes our keys into the prefix's user.reg, replacing any earlier copy.
@@ -419,7 +679,10 @@ mod imp {
             .map_or(0, |d| d.as_secs());
         let mut section = format!("[Software\\\\Open Shen] {stamp}\n");
         for (name, value) in values {
-            section.push_str(&format!("\"{name}\"=\"{}\"\n", reg_escape(value)));
+            section.push_str(&format!(
+                "\"{name}\"=\"{}\"\n",
+                super::reg::escape(value, b"\"\"")
+            ));
         }
         section
     }
@@ -458,9 +721,15 @@ mod imp {
             }
             out.push_str(section);
         }
-        let tmp = file.with_extension("reg.open-shen");
-        std::fs::write(&tmp, out)?;
-        std::fs::rename(&tmp, file).map_err(fs_error("write", file))
+        let tmp = paths::write_temp(
+            |n| file.with_extension(format!("reg.open-shen-{n}")),
+            |tmp| std::io::Write::write_all(&mut std::fs::File::create_new(tmp)?, out.as_bytes()),
+        )?;
+        let result = std::fs::rename(&tmp, file).map_err(fs_error("write", file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -572,7 +841,12 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "not a registry file\n"
         );
-        assert!(!root.join("system.reg.open-shen").exists());
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, ["system.reg"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
