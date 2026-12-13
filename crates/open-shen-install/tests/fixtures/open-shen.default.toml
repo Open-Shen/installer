@@ -1,0 +1,57 @@
+# Written by YS Compass. Edits made here stop Compass from rewriting this file.
+
+[server]
+region = "local"
+shutdown_timeout_ms = 90000
+
+[metrics]
+enabled = false
+
+[broker]
+kind = "in_process"
+
+[resources]
+path = "/home/user/.local/share/open-shen/resources.zip"
+
+[crypto]
+keys_dir = "resources/keys"
+
+[sdk]
+regions = ["local"]
+auto_create = true
+gate_address = "127.0.0.1:22102"
+default_permissions = ["*"]
+
+[sdk.http]
+listen = "127.0.0.1:8080"
+
+[sdk.database]
+url = "sqlite://data/accounts.db"
+
+[dispatch]
+
+[dispatch.regions.local]
+title = "Open Shen"
+accept_versions = ["7.2"]
+
+[gate]
+listen = "127.0.0.1:22102"
+
+[node]
+
+[multi]
+services = ["mail", "social", "offline", "activity", "blueprint", "mp", "match", "gcg"]
+
+[admin]
+listen = "127.0.0.1:22400"
+
+[[admin.tokens]]
+name = "compass"
+token_env = "OPEN_SHEN_ADMIN_TOKEN"
+permissions = "*"
+
+[dbgate.database]
+url = "sqlite://data/region-local.db"
+
+[game.tunnel]
+listen = "mem"
