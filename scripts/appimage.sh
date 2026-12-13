@@ -20,7 +20,8 @@ Categories=Utility;
 EOF
 
 curl -fsSLo "$dir/appimagetool" \
-  https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+  https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $dir/appimagetool" | sha256sum -c -
 chmod +x "$dir/appimagetool"
 # CI runners have no FUSE.
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$dir/appimagetool" "$dir/AppDir" "$out"
