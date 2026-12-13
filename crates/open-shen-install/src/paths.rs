@@ -194,6 +194,39 @@ pub(crate) fn write_temp(
     }
 }
 
+/// Places `bytes` at `path` whole and owner-only; false when a file was already there.
+pub(crate) fn write_new(
+    temp_name: impl Fn(String) -> PathBuf,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<bool, Error> {
+    let tmp = write_temp(temp_name, |tmp| create_private(tmp, bytes))?;
+    // A hard link, unlike a rename, fails rather than replace a file placed meanwhile.
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    let placed = match linked {
+        // FAT has no hard links; create_new still never replaces, it just isn't atomic.
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => create_private(path, bytes),
+        r => r,
+    };
+    match placed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(fs_error("write", path)(e)),
+    }
+}
+
+fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

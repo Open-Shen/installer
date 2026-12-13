@@ -1,4 +1,3 @@
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::encoding::AsDer as _;
@@ -121,33 +120,7 @@ fn generate() -> Result<Vec<u8>, Error> {
 /// False when another installer placed `path` first.
 fn write(dir: &Path, path: &Path, der: &[u8]) -> Result<bool, Error> {
     // In `dir`, since the server refuses any stray file in `client/`.
-    let tmp = crate::paths::write_temp(
-        |n| dir.join(format!(".open-shen-key-{n}.part")),
-        |tmp| write_new(tmp, der),
-    )?;
-    // A hard link, unlike a rename, fails rather than replace a key placed meanwhile.
-    let linked = std::fs::hard_link(&tmp, path);
-    let _ = std::fs::remove_file(&tmp);
-    let placed = match linked {
-        // FAT has no hard links; create_new still never replaces, it just isn't atomic.
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => write_new(path, der),
-        r => r,
-    };
-    match placed {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(fs_error("write", path)(e)),
-    }
-}
-
-fn write_new(path: &Path, der: &[u8]) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(der)?;
-    file.sync_all()
+    crate::paths::write_new(|n| dir.join(format!(".open-shen-key-{n}.part")), path, der)
 }
 
 #[cfg(test)]
