@@ -29,9 +29,13 @@ pub(crate) const ORIGINAL: &str = "AstrolabeOrig.dll";
 pub(crate) const LEGACY_ORIGINAL: &str = "Astrolabe.dll.orig";
 
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+    sha256_reader(std::fs::File::open(path)?)
+}
+
+/// Hashes to the end of `reader`, say a `&File` the caller opened with its own share or QoS flags.
+pub fn sha256_reader(mut reader: impl io::Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
+    io::copy(&mut reader, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -479,6 +483,18 @@ mod tests {
             b"other's"
         );
         assert!(!game.join("AstrolabeOrig.dll").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_reader_hashes_like_its_file() {
+        let root = std::env::temp_dir().join(format!("osi-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("x");
+        std::fs::write(&path, b"abc").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(sha256_reader(&file).unwrap(), sha256_file(&path).unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 
