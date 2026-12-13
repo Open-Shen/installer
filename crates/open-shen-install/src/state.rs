@@ -22,6 +22,8 @@ pub struct State {
     pub config: Config,
     /// Hash of the Astrolabe.dll we put in the game; anything else there is the game's own.
     pub client_sha256: Option<String>,
+    /// Hash of the `open-shen.toml` we wrote; YS Compass owns a file that still matches it.
+    pub server_config_sha256: Option<String>,
     pub wine_prefix: Option<PathBuf>,
     pub flatpak: FlatpakGrant,
 }
@@ -54,6 +56,14 @@ mod tests {
         let state: State = toml::from_str(old).unwrap();
         assert_eq!(state.flatpak, FlatpakGrant::default());
         assert_eq!(state.wine_prefix, Some("/pfx".into()));
+    }
+
+    #[test]
+    fn a_state_file_from_before_the_server_config_still_reads() {
+        let old = "installer_version = \"0.2.5\"\nclient_sha256 = \"ab12\"\n";
+        let state: State = toml::from_str(old).unwrap();
+        assert_eq!(state.server_config_sha256, None);
+        assert_eq!(state.client_sha256.as_deref(), Some("ab12"));
     }
 
     #[test]

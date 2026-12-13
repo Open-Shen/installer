@@ -320,7 +320,7 @@ impl CustomizeView {
 
     pub fn size(&self) -> (f32, f32) {
         if self.page == Page::Presets {
-            return (500., 440.);
+            return (500., 480.);
         }
         let c = &self.config;
         let parts = if self.preset == Preset::Custom {
