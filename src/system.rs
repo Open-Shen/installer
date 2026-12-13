@@ -301,25 +301,40 @@ mod imp {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
+        // Retried for 30 s, since antivirus or Explorer can hold the exe after we exit.
         let script = format!(
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $env:OSI_EXE -Force; \
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
+             foreach ($i in 1..60) {{ try {{ Remove-Item -LiteralPath $env:OSI_EXE -Force -ErrorAction Stop; break }} \
+             catch {{ if ($i -eq 60) {{ $_ | Out-File -LiteralPath $env:OSI_LOG }} else {{ Start-Sleep -Milliseconds 500 }} }} }}; \
              if (-not (Get-ChildItem -LiteralPath $env:OSI_DIR -Force)) {{ Remove-Item -LiteralPath $env:OSI_DIR -Force }}",
             std::process::id(),
         );
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .env("OSI_EXE", exe)
-            .env("OSI_DIR", dir)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-            .spawn()
+        let spawn = |flags| {
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ])
+                .env("OSI_EXE", exe)
+                .env("OSI_DIR", dir)
+                .env(
+                    "OSI_LOG",
+                    std::env::temp_dir().join("open-shen-installer-cleanup.log"),
+                )
+                // Our own folder would be its working folder, and Windows won't delete that.
+                .current_dir(std::env::temp_dir())
+                .creation_flags(flags)
+                .spawn()
+        };
+        // Out of our job, so a launcher that kills our children on exit can't take it too.
+        spawn(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB)
+            .or_else(|_| spawn(CREATE_NO_WINDOW | DETACHED_PROCESS))
             .context("schedule removal of the installer")?;
         Ok(())
     }
