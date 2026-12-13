@@ -78,21 +78,31 @@ fn move_file(src: &Path, dst: &Path) -> Result<(), Error> {
     }
 }
 
-/// Refuses a Plugins or data folder that links out, say into a second install.
+/// Refuses a Plugins folder that links out of the data folder, which may itself be a link.
 fn refuse_outside_game(game: &Path, astro: &Path) -> Result<(), Error> {
-    refuse_link_out(game, astro.parent().expect("Astrolabe.dll sits in Plugins"))
+    let plugins = astro.parent().expect("Astrolabe.dll sits in Plugins");
+    let data = plugins.parent().expect("Plugins sits in the data folder");
+    let real = data.canonicalize().map_err(fs_error("resolve", data))?;
+    let owner = real.parent().expect("a data folder has a parent");
+    // A data folder moved to another drive is fine, one inside a second install isn't.
+    if owner != game.canonicalize().map_err(fs_error("resolve", game))?
+        && paths::game_exe(owner).is_some()
+    {
+        return Err(Error::OutsideGame(data.to_path_buf()));
+    }
+    refuse_link_out(data, plugins)
 }
 
-/// Refuses a folder in the game that resolves outside it.
-pub(crate) fn refuse_link_out(game: &Path, dir: &Path) -> Result<(), Error> {
+/// Refuses `dir` when it resolves outside `root`.
+pub(crate) fn refuse_link_out(root: &Path, dir: &Path) -> Result<(), Error> {
     let real = match dir.canonicalize() {
         Ok(real) => real,
         // Nothing to follow, and writing into it fails on its own.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(fs_error("resolve", dir)(e)),
     };
-    let game = game.canonicalize().map_err(fs_error("resolve", game))?;
-    if !real.starts_with(&game) {
+    let root = root.canonicalize().map_err(fs_error("resolve", root))?;
+    if !real.starts_with(&root) {
         return Err(Error::OutsideGame(dir.to_path_buf()));
     }
 
@@ -483,6 +493,67 @@ mod tests {
             b"other's"
         );
         assert!(!game.join("AstrolabeOrig.dll").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_linked_to_another_drive_takes_the_patch_and_restores() {
+        let root = std::env::temp_dir().join(format!("osi-link-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let moved = root.join("elsewhere/GenshinImpact_Data");
+        std::fs::create_dir_all(moved.join("Plugins")).unwrap();
+        std::fs::write(moved.join("Plugins/Astrolabe.dll"), b"original").unwrap();
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
+        std::os::unix::fs::symlink(&moved, game.join("GenshinImpact_Data")).unwrap();
+        let install = root.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let client = install.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+        let astro = moved.join("Plugins/Astrolabe.dll");
+
+        let sha = patch_game(&game, &client, &install, None, &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"mod");
+        assert_eq!(
+            std::fs::read(game.join("AstrolabeOrig.dll")).unwrap(),
+            b"original"
+        );
+        restore_game(&game, &install, Some(&sha), &quiet).unwrap();
+        assert_eq!(std::fs::read(&astro).unwrap(), b"original");
+
+        let other = root.join("other/Plugins");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_dir_all(moved.join("Plugins")).unwrap();
+        std::os::unix::fs::symlink(&other, moved.join("Plugins")).unwrap();
+        let result = patch_game(&game, &client, &install, None, &quiet);
+        assert!(matches!(result, Err(Error::OutsideGame(_))), "{result:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_linked_into_another_install_is_refused() {
+        let root = std::env::temp_dir().join(format!("osi-link-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let other = fake_game(&root.join("other"));
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("GenshinImpact.exe"), b"").unwrap();
+        let data = other.join("GenshinImpact_Data");
+        std::os::unix::fs::symlink(&data, game.join("GenshinImpact_Data")).unwrap();
+        let install = root.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        let client = install.join("client.dll");
+        std::fs::write(&client, b"mod").unwrap();
+
+        let result = patch_game(&game, &client, &install, None, &quiet);
+        assert!(matches!(result, Err(Error::OutsideGame(_))), "{result:?}");
+        assert_eq!(
+            std::fs::read(data.join("Plugins/Astrolabe.dll")).unwrap(),
+            b"original"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
