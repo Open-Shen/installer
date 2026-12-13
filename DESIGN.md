@@ -1,6 +1,6 @@
 # Open Shen installer design
 
-- System: Simple (Strata, steel tint), `themes/theme.json` copied from gpui-taste. `.SystemUIFont`.
+- System: Simple (Strata), `themes/theme.json` recoloured to the openshen.net iris palette. `.SystemUIFont`.
 - Follows the OS light/dark setting in every window (`Theme::sync_system_appearance`).
 - Layout: main window is a 420 x 230 utility card (min size, resizable so Wayland doesn't pin
   max to min). Opening the log asks for 190 px more; actions sit above the log and the log
