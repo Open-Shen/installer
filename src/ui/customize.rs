@@ -415,7 +415,7 @@ impl CustomizeView {
             )
     }
 
-    /// Folder name in gold, the full path left to the picker; long paths read badly here.
+    /// Folder name in the accent, the full path left to the picker; long paths read badly here.
     fn path_field(
         &self,
         id: &'static str,
@@ -426,11 +426,11 @@ impl CustomizeView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        // primary's light gold is a fill colour; warning is the same gold dark enough for text.
+        // Primary's iris is a fill colour; link is the shade that reads as text.
         let color = if disabled {
             theme.muted_foreground
         } else {
-            theme.warning
+            theme.link
         };
         let name: SharedString = path
             .and_then(|p| p.file_name())
