@@ -152,7 +152,7 @@ impl CustomizeView {
     ) {
         let target = match stream {
             Stream::Bin => &self.bin_version,
-            Stream::Compass => &self.compass_version,
+            Stream::Compass | Stream::CompassAppImage => &self.compass_version,
             Stream::Resources => &self.resources_version,
             Stream::Gm => &self.gm_version,
             Stream::Client(edition) => {

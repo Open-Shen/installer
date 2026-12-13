@@ -330,7 +330,7 @@ fn run_step(
         Step::Download(stream) => {
             let dest = match stream {
                 Stream::Bin => paths::server_exe(&c.install_dir),
-                Stream::Compass => paths::compass_exe(&c.install_dir),
+                Stream::Compass | Stream::CompassAppImage => paths::compass_exe(&c.install_dir),
                 Stream::Resources => c.user_dir.join("resources.zip"),
                 Stream::Client(_) => client_staging(&c.install_dir),
                 Stream::Gm => gm_staging(&c.install_dir),

@@ -40,6 +40,8 @@ pub enum Stream {
     Bin,
     Client(Edition),
     Compass,
+    /// Compass's Linux AppImage, which only Compass's own updater fetches.
+    CompassAppImage,
     Resources,
     Gm,
 }
@@ -49,7 +51,7 @@ impl Stream {
         match self {
             Stream::Bin => "Open Shen server",
             Stream::Client(_) => "client patch",
-            Stream::Compass => "YS Compass",
+            Stream::Compass | Stream::CompassAppImage => "YS Compass",
             Stream::Resources => "server resources",
             Stream::Gm => "GM panel",
         }
@@ -67,6 +69,9 @@ impl Stream {
                     paths::compass_platform().unwrap_or("linux-x86")
                 )
             }
+            Stream::CompassAppImage => {
+                format!("{prefix}/compass/{}{v}", paths::COMPASS_APPIMAGE_PLATFORM)
+            }
             Stream::Resources => format!("{prefix}/resources{v}"),
             Stream::Gm => format!("{prefix}/gm{v}"),
             Stream::Client(e) => format!("{prefix}/client{v}?edition={}", e.as_str()),
@@ -77,7 +82,7 @@ impl Stream {
         match self {
             Stream::Bin => &config.versions.bin,
             Stream::Client(_) => &config.versions.client,
-            Stream::Compass => &config.versions.compass,
+            Stream::Compass | Stream::CompassAppImage => &config.versions.compass,
             Stream::Resources => &config.versions.resources,
             Stream::Gm => &config.versions.gm,
         }
@@ -652,5 +657,9 @@ mod tests {
             "/manifest/client?edition=patch"
         );
         assert!(Stream::Bin.path(true).starts_with("/manifest/bin/"));
+        assert_eq!(
+            Stream::CompassAppImage.path(false),
+            "/compass/linux-x86-appimage/{v}"
+        );
     }
 }

@@ -63,6 +63,9 @@ pub fn bin_platform() -> &'static str {
     }
 }
 
+/// Compass's AppImage build, a separate autopatch platform from its plain Linux binary.
+pub const COMPASS_APPIMAGE_PLATFORM: &str = "linux-x86-appimage";
+
 pub fn compass_platform() -> Option<&'static str> {
     match bin_platform() {
         "linux-arm64" => None,
